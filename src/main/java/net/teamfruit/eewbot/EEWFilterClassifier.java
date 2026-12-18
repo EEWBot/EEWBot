@@ -16,6 +16,27 @@ public final class EEWFilterClassifier {
     private EEWFilterClassifier() {
     }
 
+    /**
+     * One filter for every channel selection the classifiers below can produce, so delivery can pre-serialize
+     * their targets at startup and the first event after a deploy does not pay for it. The intensity threshold
+     * does not change the selection, so any value stands for all of them.
+     * <p>
+     * Add a new classifier's filters here too; EEWFilterClassifierTest fails for a classifier left out.
+     */
+    public static List<ChannelFilter> deliveryFilters() {
+        List<ChannelFilter> filters = new ArrayList<>();
+        for (boolean isWarning : new boolean[]{true, false}) {
+            for (boolean isImportant : new boolean[]{true, false}) {
+                filters.add(classifyEEW(isWarning, isImportant, SeismicIntensity.ONE));
+            }
+        }
+        filters.addAll(classifyDmdataCancellation(DeliveryHistory.EMPTY));
+        filters.add(classifyQuakeInfo(SeismicIntensity.ONE));
+        filters.add(classifyQuakeInfo(null));
+        filters.add(classifyTsunami());
+        return List.copyOf(filters);
+    }
+
     public static ChannelFilter classifyEEW(boolean isWarning, boolean isImportant, SeismicIntensity maxIntensity) {
         ChannelFilter.Builder builder = ChannelFilter.builder();
         if (isWarning)

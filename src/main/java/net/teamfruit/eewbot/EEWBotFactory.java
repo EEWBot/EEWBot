@@ -30,6 +30,7 @@ import net.teamfruit.eewbot.registry.destination.remote.RemoteDestinationBackend
 import net.teamfruit.eewbot.registry.destination.remote.RemoteReadOnlyDestinationCleanup;
 import net.teamfruit.eewbot.slashcommand.SlashCommandContext;
 import net.teamfruit.eewbot.slashcommand.SlashCommandHandler;
+import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 import reactor.core.Disposable;
 
 import java.io.IOException;
@@ -37,6 +38,7 @@ import java.net.http.HttpClient;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
@@ -92,7 +94,7 @@ public class EEWBotFactory {
             DestinationBackend selectedBackend = openDestinationBackend(config.getDatabase(),
                     EEWBot.DATA_DIRECTORY != null ? Paths.get(EEWBot.DATA_DIRECTORY) : null);
             DestinationRegistries registries = initializeDestinationRegistries(
-                    selectedBackend, snapshotReloadExecutor, scheduledExecutor);
+                    selectedBackend, snapshotReloadExecutor, scheduledExecutor, EEWFilterClassifier.deliveryFilters());
             backend = registries.backend();
             SnapshotDeliveryRegistry deliveryRegistry = registries.deliveryRegistry();
             revisionPoller = registries.revisionPoller();
@@ -219,16 +221,31 @@ public class EEWBotFactory {
         }
     }
 
-    // Takes ownership of the backend; caller owns it after successful initialization.
     static DestinationRegistries initializeDestinationRegistries(
             DestinationBackend backend,
             ExecutorService snapshotReloadExecutor,
             ScheduledExecutorService scheduledExecutor
     ) {
+        return initializeDestinationRegistries(backend, snapshotReloadExecutor, scheduledExecutor, List.of());
+    }
+
+    /**
+     * Takes ownership of the backend; caller owns it after successful initialization.
+     *
+     * @param warmUpFilters filters whose webhook-sender targets every snapshot pre-serializes from the start
+     */
+    static DestinationRegistries initializeDestinationRegistries(
+            DestinationBackend backend,
+            ExecutorService snapshotReloadExecutor,
+            ScheduledExecutorService scheduledExecutor,
+            Collection<ChannelFilter> warmUpFilters
+    ) {
         RevisionPoller poller = null;
         try {
             DestinationConfigSource source = backend.getConfigSource();
             SnapshotDeliveryRegistry delivery = new SnapshotDeliveryRegistry(source, snapshotReloadExecutor);
+            // Registered before the first load, so the snapshot that goes live is already warm.
+            delivery.warmUpFilters(warmUpFilters);
             delivery.initializeSnapshot();
             poller = backend instanceof RemoteDestinationBackend remote
                     ? new RevisionPoller(delivery, source, remote.getPollScheduler(), remote.getPollIntervalMillis(), true)

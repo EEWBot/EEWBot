@@ -207,6 +207,21 @@ class SnapshotDeliveryRegistryTest {
     class ReloadTests {
 
         @Test
+        @DisplayName("filters registered before initialization are warm in the first snapshot")
+        void warmUpFiltersBeforeInitialization() {
+            TestSnapshotLoader loader = new TestSnapshotLoader(() -> new DeliverySnapshot(1L, List.of(simpleDc(1))));
+            SnapshotDeliveryRegistry registry = new SnapshotDeliveryRegistry(new FakeDestinationConfigSource(loader, () -> 1L), reloadExecutor);
+            registry.warmUpFilters(List.of(
+                    ChannelFilter.builder().tsunami(true).build(),
+                    ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.ONE).build()));
+            registry.initializeSnapshot();
+
+            assertThat(registry.getSnapshot().preSerializedSelections()).isEqualTo(2);
+            registry.getDeliveryChannels(ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.SEVEN).build());
+            assertThat(registry.getSnapshot().preSerializedSelections()).isEqualTo(2);
+        }
+
+        @Test
         @DisplayName("a reloaded snapshot pre-serializes the targets of filters already delivered")
         void reloadWarmsUpDeliveredFilters() throws Exception {
             StubRevisionStore revisionStore = new StubRevisionStore(1L);

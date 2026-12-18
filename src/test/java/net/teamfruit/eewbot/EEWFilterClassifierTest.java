@@ -243,4 +243,75 @@ class EEWFilterClassifierTest {
         assertThat(filter.isEewAlertPresent()).isFalse();
         assertThat(filter.isIntensityPresent()).isFalse();
     }
+
+    /**
+     * Every selection a classifier can produce must be warmed up at startup. Classifiers taking only booleans
+     * and intensities are exercised with every argument combination; others need an explicit case below,
+     * and a classifier that is neither fails here.
+     */
+    @Test
+    void deliveryFiltersCoverEverySelectionTheClassifiersProduce() throws Exception {
+        java.util.Set<List<Object>> warmed = new java.util.HashSet<>();
+        EEWFilterClassifier.deliveryFilters().forEach(filter -> warmed.add(filter.selectionKey()));
+
+        java.util.Set<String> explicitlyCovered = java.util.Set.of("classifyDmdataCancellation", "classifyQuakeInfoCancellation");
+        List<ChannelFilter> produced = new java.util.ArrayList<>();
+        for (java.lang.reflect.Method method : EEWFilterClassifier.class.getDeclaredMethods()) {
+            if (!java.lang.reflect.Modifier.isPublic(method.getModifiers()) || method.getName().equals("deliveryFilters")
+                    || method.getReturnType() != ChannelFilter.class && method.getReturnType() != List.class)
+                continue;
+            if (explicitlyCovered.contains(method.getName()))
+                continue;
+            List<List<Object>> argumentLists = argumentCombinations(method);
+            assertThat(argumentLists).as("%s takes arguments this test cannot generate: cover it explicitly", method).isNotNull();
+            for (List<Object> args : argumentLists) {
+                Object result = method.invoke(null, args.toArray());
+                if (result instanceof ChannelFilter filter) produced.add(filter);
+                else for (Object filter : (List<?>) result) produced.add((ChannelFilter) filter);
+            }
+        }
+        for (SeismicIntensity warning : intensitiesOrNull()) {
+            for (SeismicIntensity forecast : intensitiesOrNull()) {
+                produced.addAll(EEWFilterClassifier.classifyDmdataCancellation(new DeliveryHistory(warning, forecast)));
+            }
+        }
+        for (SeismicIntensity intensity : intensitiesOrNull()) {
+            for (boolean complete : new boolean[]{true, false}) {
+                produced.add(EEWFilterClassifier.classifyQuakeInfoCancellation(new QuakeInfoStore.DeliveryHistory(intensity, complete, "test")));
+            }
+        }
+
+        assertThat(produced).isNotEmpty();
+        for (ChannelFilter filter : produced) {
+            assertThat(warmed).as("selection of %s", filter.selectionKey()).contains(filter.selectionKey());
+        }
+    }
+
+    private static List<SeismicIntensity> intensitiesOrNull() {
+        List<SeismicIntensity> values = new java.util.ArrayList<>(List.of(SeismicIntensity.values()));
+        values.add(null);
+        return values;
+    }
+
+    /** Every combination of arguments, or null if a parameter type is not a boolean or an intensity. */
+    private static List<List<Object>> argumentCombinations(java.lang.reflect.Method method) {
+        List<List<Object>> combinations = new java.util.ArrayList<>();
+        combinations.add(List.of());
+        for (Class<?> type : method.getParameterTypes()) {
+            List<?> values;
+            if (type == boolean.class) values = List.of(true, false);
+            else if (type == SeismicIntensity.class) values = intensitiesOrNull();
+            else return null;
+            List<List<Object>> next = new java.util.ArrayList<>();
+            for (List<Object> prefix : combinations) {
+                for (Object value : values) {
+                    List<Object> args = new java.util.ArrayList<>(prefix);
+                    args.add(value);
+                    next.add(args);
+                }
+            }
+            combinations = next;
+        }
+        return combinations;
+    }
 }
