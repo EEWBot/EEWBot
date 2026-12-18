@@ -100,6 +100,17 @@ public final class DeliverySnapshot {
         return (int) Math.min(Integer.MAX_VALUE, (long) Math.ceil(size / 0.75d) + 1);
     }
 
+    /**
+     * Pre-serialize the webhook-sender targets of the given filters now rather than on their first delivery.
+     */
+    public void warmUp(Collection<ChannelFilter> filters) {
+        this.webhookTargetsIndex.warmUp(filters);
+    }
+
+    int preSerializedSelections() {
+        return this.webhookTargetsIndex.selectionCount();
+    }
+
     public long getRevision() {
         return this.revision;
     }
@@ -114,8 +125,8 @@ public final class DeliverySnapshot {
 
     /**
      * Get channels partitioned by webhook presence, applying the given filter.
-     * For the filters EEW, quake info and tsunami delivery use, the partition also carries
-     * the webhook-sender {@code targets} already serialized per language.
+     * The partition also carries the webhook-sender {@code targets} already serialized per language,
+     * memoized per filter (see {@link WebhookTargetsIndex}).
      */
     public DeliveryPartition getPartitionedByWebhook(ChannelFilter filter) {
         return new DeliveryPartition(

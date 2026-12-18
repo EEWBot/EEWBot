@@ -34,7 +34,10 @@ class WebhookTargetsIndexTest {
         return new DeliverySnapshot(seed, channels);
     }
 
-    private static List<ChannelFilter> supportedFilters() {
+    /**
+     * Delivery filters, and arbitrary others: the index treats them all alike.
+     */
+    private static List<ChannelFilter> filters() {
         List<ChannelFilter> filters = new ArrayList<>();
         for (SeismicIntensity intensity : SeismicIntensity.values()) {
             for (boolean warning : new boolean[]{true, false}) {
@@ -44,11 +47,19 @@ class WebhookTargetsIndexTest {
             }
             filters.add(EEWFilterClassifier.classifyQuakeInfo(intensity));
             filters.add(ChannelFilter.builder().eewAlert(true).eewDecimation(true).intensity(intensity).build());
+            filters.add(ChannelFilter.builder().intensity(intensity).build());
         }
         filters.add(EEWFilterClassifier.classifyQuakeInfo(null));
         filters.add(EEWFilterClassifier.classifyTsunami());
+        filters.add(ChannelFilter.builder().build());
         filters.add(ChannelFilter.builder().eewAlert(true).build());
-        filters.add(ChannelFilter.builder().eewPrediction(true).build());
+        filters.add(ChannelFilter.builder().eewAlert(false).build());
+        filters.add(ChannelFilter.builder().eewAlert(true).eewPrediction(true).build());
+        filters.add(ChannelFilter.builder().eewDecimation(false).build());
+        filters.add(ChannelFilter.builder().quakeInfo(true).hasGuild(true).build());
+        filters.add(ChannelFilter.builder().tsunami(true).webhookId(77L).build());
+        filters.add(ChannelFilter.builder().eewAlert(true).isThread(false).build());
+        filters.add(ChannelFilter.builder().channelId(5L).build());
         return filters;
     }
 
@@ -56,7 +67,7 @@ class WebhookTargetsIndexTest {
     void preSerializedTargetsMatchTheFilteredWebhookChannels() {
         for (long seed = 0; seed < 20; seed++) {
             DeliverySnapshot snapshot = randomSnapshot(seed, 300);
-            for (ChannelFilter filter : supportedFilters()) {
+            for (ChannelFilter filter : filters()) {
                 DeliveryPartition partition = snapshot.getPartitionedByWebhook(filter);
                 assertThat(partition.webhookSenderTargets()).isNotNull();
                 for (int maxTargets : new int[]{1, 7, 250}) {
@@ -96,21 +107,35 @@ class WebhookTargetsIndexTest {
     }
 
     @Test
-    void otherFiltersAreNotPreSerialized() {
+    void filtersDifferingOnlyInIntensityShareOneSelection() {
         DeliverySnapshot snapshot = randomSnapshot(1, 50);
-        List<ChannelFilter> filters = Arrays.asList(
-                null,
-                ChannelFilter.builder().build(),
-                ChannelFilter.builder().eewAlert(false).build(),
-                ChannelFilter.builder().eewAlert(true).eewPrediction(true).build(),
-                ChannelFilter.builder().eewDecimation(false).build(),
-                ChannelFilter.builder().intensity(SeismicIntensity.THREE).build(),
-                ChannelFilter.builder().quakeInfo(true).hasGuild(true).build(),
-                ChannelFilter.builder().tsunami(true).webhookId(77L).build(),
-                ChannelFilter.builder().eewAlert(true).isThread(false).build());
-        for (ChannelFilter filter : filters) {
-            assertThat(snapshot.getPartitionedByWebhook(filter).webhookSenderTargets()).isNull();
+        for (SeismicIntensity intensity : SeismicIntensity.values()) {
+            snapshot.getPartitionedByWebhook(EEWFilterClassifier.classifyEEW(true, false, intensity));
         }
+        snapshot.getPartitionedByWebhook(ChannelFilter.builder().eewAlert(true).eewDecimation(false).build());
+        assertThat(snapshot.preSerializedSelections()).isEqualTo(1);
+    }
+
+    @Test
+    void warmUpBuildsSelectionsAheadOfDelivery() {
+        DeliverySnapshot snapshot = randomSnapshot(1, 50);
+        snapshot.warmUp(List.of(EEWFilterClassifier.classifyTsunami(), EEWFilterClassifier.classifyQuakeInfo(null)));
+        assertThat(snapshot.preSerializedSelections()).isEqualTo(2);
+        snapshot.getPartitionedByWebhook(EEWFilterClassifier.classifyQuakeInfo(SeismicIntensity.THREE));
+        assertThat(snapshot.preSerializedSelections()).isEqualTo(2);
+    }
+
+    @Test
+    void unservedFiltersFallBackToTheGenericEncoder() {
+        DeliverySnapshot snapshot = randomSnapshot(1, 50);
+        assertThat(snapshot.getPartitionedByWebhook(null).webhookSenderTargets()).isNull();
+
+        for (long id = 0; id < WebhookTargetsIndex.MAX_SELECTIONS; id++) {
+            assertThat(snapshot.getPartitionedByWebhook(ChannelFilter.builder().channelId(id).build()).webhookSenderTargets()).isNotNull();
+        }
+        // Past the bound, new selections are not memoized; known ones still are.
+        assertThat(snapshot.getPartitionedByWebhook(ChannelFilter.builder().channelId(-1L).build()).webhookSenderTargets()).isNull();
+        assertThat(snapshot.getPartitionedByWebhook(ChannelFilter.builder().channelId(0L).build()).webhookSenderTargets()).isNotNull();
     }
 
     @Test

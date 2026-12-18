@@ -5,6 +5,9 @@ import net.teamfruit.eewbot.registry.destination.DestinationConfigSource;
 import net.teamfruit.eewbot.registry.destination.DestinationDeliveryRegistry;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -20,6 +23,11 @@ public class SnapshotDeliveryRegistry implements DestinationDeliveryRegistry {
     private final ExecutorService reloadExecutor;
     private final AtomicReference<DeliverySnapshot> snapshotRef;
     private final AtomicBoolean reloadScheduled = new AtomicBoolean(false);
+    /**
+     * Filters delivery has used, one per selection key: a reloaded snapshot pre-serializes their targets before it
+     * goes live, so nothing has to list the kinds of information being delivered.
+     */
+    private final Map<List<Object>, ChannelFilter> deliveredFilters = new ConcurrentHashMap<>();
 
     public SnapshotDeliveryRegistry(
             DestinationConfigSource configSource,
@@ -91,6 +99,7 @@ public class SnapshotDeliveryRegistry implements DestinationDeliveryRegistry {
         if (current != null && current.getRevision() == loaded.getRevision()) {
             return; // Already up to date
         }
+        loaded.warmUp(this.deliveredFilters.values());
         this.snapshotRef.set(loaded);
         Log.logger.debug("Snapshot reloaded: {} channels, revision {}",
                 loaded.size(), loaded.getRevision());
@@ -106,6 +115,8 @@ public class SnapshotDeliveryRegistry implements DestinationDeliveryRegistry {
         if (snapshot == null) {
             throw new IllegalStateException("Snapshot not initialized. Call initializeSnapshot() first.");
         }
+        if (filter != null && this.deliveredFilters.size() < WebhookTargetsIndex.MAX_SELECTIONS)
+            this.deliveredFilters.putIfAbsent(filter.selectionKey(), filter);
         return snapshot.getPartitionedByWebhook(filter);
     }
 }

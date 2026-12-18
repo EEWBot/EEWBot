@@ -207,6 +207,29 @@ class SnapshotDeliveryRegistryTest {
     class ReloadTests {
 
         @Test
+        @DisplayName("a reloaded snapshot pre-serializes the targets of filters already delivered")
+        void reloadWarmsUpDeliveredFilters() throws Exception {
+            StubRevisionStore revisionStore = new StubRevisionStore(1L);
+            TestSnapshotLoader loader = new TestSnapshotLoader(() -> new DeliverySnapshot(revisionStore.getRevision(), List.of(simpleDc(1))));
+            SnapshotDeliveryRegistry registry = new SnapshotDeliveryRegistry(new FakeDestinationConfigSource(loader, revisionStore::getRevision), reloadExecutor);
+            registry.initializeSnapshot();
+            registry.getDeliveryChannels(ChannelFilter.builder().tsunami(true).build());
+            registry.getDeliveryChannelsMatchingAny(List.of(
+                    ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.THREE).build(),
+                    ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.FIVE_PLUS).build()));
+
+            revisionStore.setRevision(2L);
+            registry.requestReload();
+            long deadline = System.currentTimeMillis() + 5000;
+            while (registry.getSnapshot().getRevision() < 2L && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10);
+            }
+
+            assertThat(registry.getSnapshot().getRevision()).isEqualTo(2L);
+            assertThat(registry.getSnapshot().preSerializedSelections()).isEqualTo(2);
+        }
+
+        @Test
         @DisplayName("should reload snapshot when revision changes")
         void reloadOnRevisionChange() throws Exception {
             CountDownLatch reloadDone = new CountDownLatch(1);

@@ -3,6 +3,9 @@ package net.teamfruit.eewbot.registry.destination.model;
 import net.teamfruit.eewbot.entity.SeismicIntensity;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliverySnapshot;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 
 public class ChannelFilter {
@@ -160,6 +163,15 @@ public class ChannelFilter {
     }
 
     public boolean test(DeliverySnapshot.DeliveryChannel channel) {
+        return testIgnoringIntensity(channel) && testIntensity(channel.minIntensity());
+    }
+
+    /**
+     * Whether the channel passes every criterion but the intensity threshold.
+     * {@link #test(DeliverySnapshot.DeliveryChannel)} is exactly this and {@link #testIntensity(SeismicIntensity)};
+     * the delivery snapshot relies on that to index channels by {@link #selectionKey()} and minimum intensity.
+     */
+    public boolean testIgnoringIntensity(DeliverySnapshot.DeliveryChannel channel) {
         if (this.hasGuildPresent && this.hasGuild != null && channel.isGuild() != this.hasGuild)
             return false;
         if (this.guildIdPresent && (channel.guildId() == null || channel.guildId() != this.guildId))
@@ -188,16 +200,38 @@ public class ChannelFilter {
             return false;
         if (this.tsunamiPresent && channel.tsunami() != this.tsunami)
             return false;
-        if (this.intensityPresent) {
-            SeismicIntensity minIntensity = channel.minIntensity();
-            if (minIntensity == null || minIntensity.getCode() > this.intensity.getCode())
-                return false;
-        }
         if (this.webhookIdPresent) {
             if (channel.webhook() == null || channel.webhook().id() != this.webhookId)
                 return false;
         }
         return true;
+    }
+
+    /**
+     * Whether a channel with the given minimum intensity passes the intensity threshold.
+     */
+    public boolean testIntensity(SeismicIntensity minIntensity) {
+        return !this.intensityPresent || minIntensity != null && minIntensity.getCode() <= this.intensity.getCode();
+    }
+
+    /**
+     * Every criterion but the intensity threshold, as a value with equals/hashCode: two filters with equal keys
+     * pass exactly the same channels in {@link #testIgnoringIntensity(DeliverySnapshot.DeliveryChannel)}.
+     * A new criterion must be added here too (ChannelFilterTest checks that every field is).
+     */
+    public List<Object> selectionKey() {
+        return Collections.unmodifiableList(Arrays.asList(
+                this.hasGuildPresent, this.hasGuild,
+                this.guildIdPresent, this.guildId,
+                this.channelIdPresent, this.channelId,
+                this.threadIdPresent, this.threadId,
+                this.isThreadPresent, this.isThread,
+                this.eewAlertPresent, this.eewAlert,
+                this.eewPredictionPresent, this.eewPrediction,
+                this.eewDecimationPresent, this.eewDecimation,
+                this.quakeInfoPresent, this.quakeInfo,
+                this.tsunamiPresent, this.tsunami,
+                this.webhookIdPresent, this.webhookId));
     }
 
     public static ChannelFilter.Builder builder() {

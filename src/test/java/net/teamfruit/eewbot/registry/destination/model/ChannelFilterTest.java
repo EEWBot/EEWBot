@@ -14,7 +14,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -576,4 +579,53 @@ class ChannelFilterTest {
         }
     }
 
+
+    @Nested
+    @DisplayName("selectionKey()")
+    class SelectionKeyTests {
+
+        /**
+         * The delivery snapshot memoizes selected channels per selectionKey(), so a criterion missing from it
+         * would make different filters share one selection. Adding a field without adding it there fails here.
+         */
+        @Test
+        @DisplayName("every criterion but the intensity threshold is part of the key")
+        void everyCriterionButIntensityIsPartOfTheKey() throws Exception {
+            List<Object> defaultKey = ChannelFilter.builder().build().selectionKey();
+            for (Field field : ChannelFilter.class.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || field.getName().startsWith("intensity"))
+                    continue;
+                ChannelFilter filter = ChannelFilter.builder().build();
+                field.setAccessible(true);
+                Class<?> type = field.getType();
+                if (type == boolean.class || type == Boolean.class) field.set(filter, true);
+                else if (type == long.class) field.setLong(filter, 1L);
+                else if (type == Long.class) field.set(filter, 1L);
+                else throw new AssertionError("Unhandled criterion type " + type + " of " + field.getName()
+                            + ": teach this test to change it, and add the field to selectionKey()");
+                assertThat(filter.selectionKey()).as(field.getName()).isNotEqualTo(defaultKey);
+            }
+        }
+
+        @Test
+        @DisplayName("the intensity threshold is not part of the key")
+        void intensityIsNotPartOfTheKey() {
+            assertThat(ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.THREE).build().selectionKey())
+                    .isEqualTo(ChannelFilter.builder().eewAlert(true).build().selectionKey());
+        }
+
+        @Test
+        @DisplayName("test() is testIgnoringIntensity() and testIntensity()")
+        void testSplitsIntoSelectionAndIntensity() {
+            ChannelFilter filter = ChannelFilter.builder().quakeInfo(true).intensity(SeismicIntensity.FOUR).build();
+            for (boolean quakeInfo : new boolean[]{true, false}) {
+                for (SeismicIntensity min : new SeismicIntensity[]{null, SeismicIntensity.ONE, SeismicIntensity.FOUR, SeismicIntensity.SEVEN}) {
+                    DeliverySnapshot.DeliveryChannel channel = new DeliverySnapshot.DeliveryChannel(1L, 1L, null, null,
+                            false, false, false, quakeInfo, false, min, "ja_jp", null);
+                    assertThat(filter.test(channel))
+                            .isEqualTo(filter.testIgnoringIntensity(channel) && filter.testIntensity(min));
+                }
+            }
+        }
+    }
 }

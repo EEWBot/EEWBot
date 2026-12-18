@@ -4,173 +4,136 @@ import net.teamfruit.eewbot.entity.SeismicIntensity;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Pre-serialized webhook-sender targets for the filters the delivery path uses.
+ * Pre-serialized webhook-sender targets, memoized per filter.
  * <p>
- * Delivery filters select one event kind (EEW alert, EEW prediction, quake info or tsunami),
- * optionally a decimation setting and optionally a maximum intensity. Channels are bucketed by
- * (kind, decimation, lang) and each bucket is sorted by minimum intensity, so the channels that pass
- * an intensity filter are always a prefix of the bucket. Each bucket keeps one UTF-8 buffer of its
- * JSON-encoded webhook URLs plus the end offset of every entry, so a lookup is a binary search and
- * any run of entries can be sent as a webhook-sender batch without copying.
+ * The index knows nothing about event kinds: which channels a filter selects is decided by
+ * {@link ChannelFilter#testIgnoringIntensity} alone, so a new kind of information needs no change here.
+ * For each {@link ChannelFilter#selectionKey()} the selected channels are bucketed by language and sorted
+ * by minimum intensity, so the channels that also pass the filter's intensity threshold are always a prefix
+ * of each bucket. Each bucket keeps one UTF-8 buffer of its JSON-encoded webhook URLs plus the end offset of
+ * every entry, so a lookup is a binary search and any run of entries can be sent as a batch without copying.
+ * <p>
+ * Buckets are built on first use, or ahead of time with {@link #warmUp}. The snapshot is immutable, so they
+ * never go stale; a reload builds a new index.
  */
 final class WebhookTargetsIndex {
 
-    private enum Kind {EEW_ALERT, EEW_PREDICTION, QUAKE_INFO, TSUNAMI}
-
-    private static final int NO_INTENSITY = Integer.MAX_VALUE;
+    /**
+     * Bound on memoized selections; filters past it are served by the generic encoder instead.
+     */
+    static final int MAX_SELECTIONS = 64;
 
     /**
-     * @param codes minimum intensity codes, ascending; channels without one sort last
-     * @param all   every channel of the bucket, in the same order
+     * Minimum intensity ascending, channels without one last: the order in which passing the threshold is monotonic.
      */
-    private record Bucket(int[] codes, WebhookSenderTargets.Slice all) {
+    private static final Comparator<DeliverySnapshot.DeliveryChannel> BY_MIN_INTENSITY = Comparator.comparing(
+            DeliverySnapshot.DeliveryChannel::minIntensity,
+            Comparator.nullsLast(Comparator.comparingInt(SeismicIntensity::getCode)));
+
+    /**
+     * @param minIntensities minimum intensity of every channel, in {@link #BY_MIN_INTENSITY} order
+     * @param all            every channel of the bucket, in the same order
+     */
+    private record Bucket(SeismicIntensity[] minIntensities, WebhookSenderTargets.Slice all) {
 
         /**
-         * Number of channels whose minimum intensity is at most the filter's.
+         * Number of channels that pass the filter's intensity threshold.
          */
-        int prefixCount(SeismicIntensity intensity) {
-            if (intensity == null) {
-                return this.codes.length;
-            }
-            int lo = 0, hi = this.codes.length;
-            int code = intensity.getCode();
+        int prefixCount(ChannelFilter filter) {
+            // testIntensity is monotonic in the minimum intensity, so the passing channels are a prefix.
+            int lo = 0, hi = this.minIntensities.length;
             while (lo < hi) {
                 int mid = (lo + hi) >>> 1;
-                if (this.codes[mid] <= code) lo = mid + 1;
+                if (filter.testIntensity(this.minIntensities[mid])) lo = mid + 1;
                 else hi = mid;
             }
             return lo;
         }
     }
 
-    // [kind][decimation ? 1 : 0] -> lang -> bucket
-    private final List<List<Map<String, Bucket>>> buckets;
+    private final DeliverySnapshot.DeliveryChannel[] webhookChannels;
+    private final Map<List<Object>, Map<String, Bucket>> selections = new ConcurrentHashMap<>();
+    private final Map<String, byte[]> encodedUrls = new ConcurrentHashMap<>();
 
     WebhookTargetsIndex(DeliverySnapshot.DeliveryChannel[] webhookChannels) {
-        Map<String, byte[]> encodedUrls = new HashMap<>();
-        List<List<Map<String, List<DeliverySnapshot.DeliveryChannel>>>> grouped = new ArrayList<>();
-        for (Kind ignored : Kind.values()) {
-            grouped.add(List.of(new HashMap<>(), new HashMap<>()));
-        }
-        for (DeliverySnapshot.DeliveryChannel channel : webhookChannels) {
-            for (Kind kind : Kind.values()) {
-                if (subscribes(channel, kind)) {
-                    grouped.get(kind.ordinal()).get(channel.eewDecimation() ? 1 : 0)
-                            .computeIfAbsent(channel.lang(), k -> new ArrayList<>()).add(channel);
-                }
-            }
-        }
-
-        List<List<Map<String, Bucket>>> built = new ArrayList<>();
-        for (List<Map<String, List<DeliverySnapshot.DeliveryChannel>>> byDecimation : grouped) {
-            List<Map<String, Bucket>> builtByDecimation = new ArrayList<>(2);
-            for (Map<String, List<DeliverySnapshot.DeliveryChannel>> byLang : byDecimation) {
-                Map<String, Bucket> builtByLang = new HashMap<>();
-                byLang.forEach((lang, channels) -> builtByLang.put(lang, buildBucket(channels, encodedUrls)));
-                builtByDecimation.add(Collections.unmodifiableMap(builtByLang));
-            }
-            built.add(List.copyOf(builtByDecimation));
-        }
-        this.buckets = List.copyOf(built);
+        this.webhookChannels = webhookChannels;
     }
 
-    private static boolean subscribes(DeliverySnapshot.DeliveryChannel channel, Kind kind) {
-        return switch (kind) {
-            case EEW_ALERT -> channel.eewAlert();
-            case EEW_PREDICTION -> channel.eewPrediction();
-            case QUAKE_INFO -> channel.quakeInfo();
-            case TSUNAMI -> channel.tsunami();
-        };
-    }
-
-    private static int intensityCode(DeliverySnapshot.DeliveryChannel channel) {
-        return channel.minIntensity() != null ? channel.minIntensity().getCode() : NO_INTENSITY;
-    }
-
-    private static Bucket buildBucket(List<DeliverySnapshot.DeliveryChannel> channels, Map<String, byte[]> encodedUrls) {
-        channels.sort(Comparator.comparingInt(WebhookTargetsIndex::intensityCode));
-        int[] codes = new int[channels.size()];
-        long[] ids = new long[channels.size()];
-        List<String> urls = new ArrayList<>(channels.size());
-        for (int i = 0; i < channels.size(); i++) {
-            DeliverySnapshot.DeliveryChannel channel = channels.get(i);
-            codes[i] = intensityCode(channel);
-            ids[i] = channel.targetId();
-            urls.add(channel.webhook().getUrl());
+    /**
+     * Build the buckets of the given filters now, so their first delivery does not pay for it.
+     */
+    void warmUp(Collection<ChannelFilter> filters) {
+        for (ChannelFilter filter : filters) {
+            bucketsFor(filter);
         }
-        return new Bucket(codes, WebhookSenderTargets.Slice.encode(urls, ids, encodedUrls));
+    }
+
+    int selectionCount() {
+        return this.selections.size();
     }
 
     /**
      * Look up the pre-serialized targets for a filter.
      *
-     * @return the targets, or {@code null} if the filter is not one this index covers
+     * @return the targets, or {@code null} if the filter is {@code null}, has an intensity criterion without
+     * a value, or there are too many distinct filters to memoize
      */
     WebhookSenderTargets lookup(ChannelFilter filter) {
-        if (filter == null) {
+        if (filter == null || filter.isIntensityPresent() && filter.getIntensity() == null) {
             return null;
         }
-        Kind kind = kindOf(filter);
-        if (kind == null) {
+        Map<String, Bucket> buckets = bucketsFor(filter);
+        if (buckets == null) {
             return null;
         }
-        if (filter.isHasGuildPresent() || filter.isGuildIdPresent() || filter.isChannelIdPresent()
-                || filter.isThreadIdPresent() || filter.isIsThreadPresent() || filter.isWebhookIdPresent()) {
-            return null;
-        }
-        SeismicIntensity intensity = null;
-        if (filter.isIntensityPresent()) {
-            intensity = filter.getIntensity();
-            if (intensity == null) {
-                return null;
+        Map<String, WebhookSenderTargets.Slice[]> slices = new HashMap<>(DeliverySnapshot.capacityFor(buckets.size()));
+        buckets.forEach((lang, bucket) -> {
+            int count = bucket.prefixCount(filter);
+            if (count > 0) {
+                slices.put(lang, new WebhookSenderTargets.Slice[]{bucket.all().prefix(count)});
             }
-        }
-
-        List<Map<String, Bucket>> byDecimation = this.buckets.get(kind.ordinal());
-        Map<String, List<WebhookSenderTargets.Slice>> slices = new HashMap<>();
-        for (int decimation = 0; decimation <= 1; decimation++) {
-            if (filter.isEewDecimationPresent() && filter.getEewDecimation() != (decimation == 1)) {
-                continue;
-            }
-            for (Map.Entry<String, Bucket> entry : byDecimation.get(decimation).entrySet()) {
-                Bucket bucket = entry.getValue();
-                int count = bucket.prefixCount(intensity);
-                if (count > 0) {
-                    slices.computeIfAbsent(entry.getKey(), k -> new ArrayList<>(2))
-                            .add(bucket.all().prefix(count));
-                }
-            }
-        }
-        Map<String, WebhookSenderTargets.Slice[]> result = new HashMap<>(DeliverySnapshot.capacityFor(slices.size()));
-        slices.forEach((lang, list) -> result.put(lang, list.toArray(new WebhookSenderTargets.Slice[0])));
-        return new WebhookSenderTargets(result);
+        });
+        return new WebhookSenderTargets(slices);
     }
 
-    /**
-     * The single event kind a filter selects, or {@code null} if it selects none or several,
-     * or excludes one (e.g. {@code eewAlert(false)}).
-     */
-    private static Kind kindOf(ChannelFilter filter) {
-        Kind kind = null;
-        int present = 0;
-        if (filter.isEewAlertPresent()) {
-            present++;
-            kind = filter.getEewAlert() ? Kind.EEW_ALERT : null;
+    private Map<String, Bucket> bucketsFor(ChannelFilter filter) {
+        List<Object> key = filter.selectionKey();
+        Map<String, Bucket> buckets = this.selections.get(key);
+        if (buckets != null) {
+            return buckets;
         }
-        if (filter.isEewPredictionPresent()) {
-            present++;
-            kind = filter.getEewPrediction() ? Kind.EEW_PREDICTION : null;
+        if (this.selections.size() >= MAX_SELECTIONS) {
+            return null;
         }
-        if (filter.isQuakeInfoPresent()) {
-            present++;
-            kind = filter.getQuakeInfo() ? Kind.QUAKE_INFO : null;
+        return this.selections.computeIfAbsent(key, k -> build(filter));
+    }
+
+    private Map<String, Bucket> build(ChannelFilter filter) {
+        Map<String, List<DeliverySnapshot.DeliveryChannel>> byLang = new HashMap<>();
+        for (DeliverySnapshot.DeliveryChannel channel : this.webhookChannels) {
+            if (filter.testIgnoringIntensity(channel)) {
+                byLang.computeIfAbsent(channel.lang(), k -> new ArrayList<>()).add(channel);
+            }
         }
-        if (filter.isTsunamiPresent()) {
-            present++;
-            kind = filter.getTsunami() ? Kind.TSUNAMI : null;
+        Map<String, Bucket> buckets = new HashMap<>(DeliverySnapshot.capacityFor(byLang.size()));
+        byLang.forEach((lang, channels) -> buckets.put(lang, buildBucket(channels)));
+        return Collections.unmodifiableMap(buckets);
+    }
+
+    private Bucket buildBucket(List<DeliverySnapshot.DeliveryChannel> channels) {
+        channels.sort(BY_MIN_INTENSITY);
+        SeismicIntensity[] minIntensities = new SeismicIntensity[channels.size()];
+        long[] ids = new long[channels.size()];
+        List<String> urls = new ArrayList<>(channels.size());
+        for (int i = 0; i < channels.size(); i++) {
+            DeliverySnapshot.DeliveryChannel channel = channels.get(i);
+            minIntensities[i] = channel.minIntensity();
+            ids[i] = channel.targetId();
+            urls.add(channel.webhook().getUrl());
         }
-        return present == 1 ? kind : null;
+        return new Bucket(minIntensities, WebhookSenderTargets.Slice.encode(urls, ids, this.encodedUrls));
     }
 }
