@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -592,18 +593,12 @@ class ChannelFilterTest {
         @DisplayName("every criterion but the intensity threshold is part of the key")
         void everyCriterionButIntensityIsPartOfTheKey() throws Exception {
             List<Object> defaultKey = ChannelFilter.builder().build().selectionKey();
-            for (Field field : ChannelFilter.class.getDeclaredFields()) {
+            for (Field field : ChannelFilter.Builder.class.getDeclaredFields()) {
                 if (Modifier.isStatic(field.getModifiers()) || field.getName().startsWith("intensity"))
                     continue;
-                ChannelFilter filter = ChannelFilter.builder().build();
-                field.setAccessible(true);
-                Class<?> type = field.getType();
-                if (type == boolean.class || type == Boolean.class) field.set(filter, true);
-                else if (type == long.class) field.setLong(filter, 1L);
-                else if (type == Long.class) field.set(filter, 1L);
-                else throw new AssertionError("Unhandled criterion type " + type + " of " + field.getName()
-                            + ": teach this test to change it, and add the field to selectionKey()");
-                assertThat(filter.selectionKey()).as(field.getName()).isNotEqualTo(defaultKey);
+                ChannelFilter.Builder builder = ChannelFilter.builder();
+                setToNonDefault(builder, field);
+                assertThat(builder.build().selectionKey()).as(field.getName()).isNotEqualTo(defaultKey);
             }
         }
 
@@ -626,6 +621,61 @@ class ChannelFilterTest {
                             .isEqualTo(filter.testIgnoringIntensity(channel) && filter.testIntensity(min));
                 }
             }
+        }
+    }
+
+    /** Set a builder field to a value other than its default, failing for a type this helper does not know. */
+    private static void setToNonDefault(ChannelFilter.Builder builder, Field field) throws IllegalAccessException {
+        field.setAccessible(true);
+        Class<?> type = field.getType();
+        if (type == boolean.class || type == Boolean.class) field.set(builder, true);
+        else if (type == long.class) field.setLong(builder, 1L);
+        else if (type == Long.class) field.set(builder, 1L);
+        else if (type == SeismicIntensity.class) field.set(builder, SeismicIntensity.FOUR);
+        else throw new AssertionError("Unhandled criterion type " + type + " of " + field.getName()
+                    + ": teach this test to change it, and add the field to selectionKey()");
+    }
+
+    @Nested
+    @DisplayName("immutability")
+    class ImmutabilityTests {
+
+        @Test
+        @DisplayName("a built filter does not change when its builder is reused")
+        void builderReuseDoesNotChangeABuiltFilter() {
+            ChannelFilter.Builder builder = ChannelFilter.builder().eewAlert(true);
+            ChannelFilter built = builder.build();
+            List<Object> key = built.selectionKey();
+
+            ChannelFilter changed = builder.eewAlert(false).tsunami(true).intensity(SeismicIntensity.SEVEN).build();
+
+            assertThat(built.selectionKey()).isEqualTo(key);
+            assertThat(built.getEewAlert()).isTrue();
+            assertThat(built.isTsunamiPresent()).isFalse();
+            assertThat(built.isIntensityPresent()).isFalse();
+            assertThat(changed).isNotSameAs(built);
+            assertThat(changed.selectionKey()).isNotEqualTo(key);
+        }
+
+        /**
+         * A field added to the builder but not copied by the filter's constructor would be silently dropped.
+         */
+        @Test
+        @DisplayName("every builder field is copied into the filter")
+        void everyBuilderFieldIsCopied() throws Exception {
+            for (Field builderField : ChannelFilter.Builder.class.getDeclaredFields()) {
+                if (Modifier.isStatic(builderField.getModifiers()))
+                    continue;
+                Field filterField = ChannelFilter.class.getDeclaredField(builderField.getName());
+                assertThat(Modifier.isFinal(filterField.getModifiers())).as(filterField.getName()).isTrue();
+                ChannelFilter.Builder builder = ChannelFilter.builder();
+                setToNonDefault(builder, builderField);
+                filterField.setAccessible(true);
+                assertThat(filterField.get(builder.build())).as(builderField.getName()).isEqualTo(builderField.get(builder));
+            }
+            long filterFields = Arrays.stream(ChannelFilter.class.getDeclaredFields()).filter(f -> !Modifier.isStatic(f.getModifiers())).count();
+            long builderFields = Arrays.stream(ChannelFilter.Builder.class.getDeclaredFields()).filter(f -> !Modifier.isStatic(f.getModifiers())).count();
+            assertThat(builderFields).isEqualTo(filterFields);
         }
     }
 }

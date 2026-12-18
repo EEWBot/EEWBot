@@ -135,6 +135,18 @@ class WebhookTargetsIndexTest {
     }
 
     @Test
+    void reusingAFiltersBuilderDoesNotChangeItsLazyFallbackTargets() {
+        DeliverySnapshot snapshot = randomSnapshot(4, 300);
+        ChannelFilter.Builder builder = ChannelFilter.builder().quakeInfo(true).intensity(SeismicIntensity.FOUR);
+        DeliveryPartition partition = snapshot.getPartitionedByWebhook(builder.build());
+
+        builder.quakeInfo(false).tsunami(true).intensity(SeismicIntensity.ONE).build();
+
+        // The map built for a fallback still holds exactly the pre-serialized targets.
+        assertBatchesCover(partition.webhookSenderTargets().batches(250), partition.webhook(), 250);
+    }
+
+    @Test
     void webhookMapIsBuiltOnlyWhenAskedFor() {
         AtomicInteger builds = new AtomicInteger();
         Map<Long, DeliveryTarget> map = Map.of(1L, new DeliveryTarget(1L, "ja_jp", "https://discord.com/api/webhooks/1/a"));

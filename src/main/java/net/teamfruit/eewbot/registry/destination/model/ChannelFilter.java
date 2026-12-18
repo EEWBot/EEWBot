@@ -8,32 +8,63 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
-public class ChannelFilter {
+/**
+ * Immutable set of delivery criteria. Delivery keeps filters around (lazily built fallback targets, warm-up
+ * registration), so a filter must never change once built: {@link Builder#build()} returns a new instance each time.
+ */
+public final class ChannelFilter {
 
-    private Boolean hasGuild;
-    private boolean hasGuildPresent;
-    private long guildId;
-    private boolean guildIdPresent;
-    private long channelId;
-    private boolean channelIdPresent;
-    private Long threadId;
-    private boolean threadIdPresent;
-    private Boolean isThread;
-    private boolean isThreadPresent;
-    private boolean eewAlert;
-    private boolean eewAlertPresent;
-    private boolean eewPrediction;
-    private boolean eewPredictionPresent;
-    private boolean eewDecimation;
-    private boolean eewDecimationPresent;
-    private boolean quakeInfo;
-    private boolean quakeInfoPresent;
-    private boolean tsunami;
-    private boolean tsunamiPresent;
-    private SeismicIntensity intensity;
-    private boolean intensityPresent;
-    private long webhookId;
-    private boolean webhookIdPresent;
+    private final Boolean hasGuild;
+    private final boolean hasGuildPresent;
+    private final long guildId;
+    private final boolean guildIdPresent;
+    private final long channelId;
+    private final boolean channelIdPresent;
+    private final Long threadId;
+    private final boolean threadIdPresent;
+    private final Boolean isThread;
+    private final boolean isThreadPresent;
+    private final boolean eewAlert;
+    private final boolean eewAlertPresent;
+    private final boolean eewPrediction;
+    private final boolean eewPredictionPresent;
+    private final boolean eewDecimation;
+    private final boolean eewDecimationPresent;
+    private final boolean quakeInfo;
+    private final boolean quakeInfoPresent;
+    private final boolean tsunami;
+    private final boolean tsunamiPresent;
+    private final SeismicIntensity intensity;
+    private final boolean intensityPresent;
+    private final long webhookId;
+    private final boolean webhookIdPresent;
+
+    private ChannelFilter(Builder builder) {
+        this.hasGuild = builder.hasGuild;
+        this.hasGuildPresent = builder.hasGuildPresent;
+        this.guildId = builder.guildId;
+        this.guildIdPresent = builder.guildIdPresent;
+        this.channelId = builder.channelId;
+        this.channelIdPresent = builder.channelIdPresent;
+        this.threadId = builder.threadId;
+        this.threadIdPresent = builder.threadIdPresent;
+        this.isThread = builder.isThread;
+        this.isThreadPresent = builder.isThreadPresent;
+        this.eewAlert = builder.eewAlert;
+        this.eewAlertPresent = builder.eewAlertPresent;
+        this.eewPrediction = builder.eewPrediction;
+        this.eewPredictionPresent = builder.eewPredictionPresent;
+        this.eewDecimation = builder.eewDecimation;
+        this.eewDecimationPresent = builder.eewDecimationPresent;
+        this.quakeInfo = builder.quakeInfo;
+        this.quakeInfoPresent = builder.quakeInfoPresent;
+        this.tsunami = builder.tsunami;
+        this.tsunamiPresent = builder.tsunamiPresent;
+        this.intensity = builder.intensity;
+        this.intensityPresent = builder.intensityPresent;
+        this.webhookId = builder.webhookId;
+        this.webhookIdPresent = builder.webhookIdPresent;
+    }
 
     public boolean isHasGuildPresent() {
         return this.hasGuildPresent;
@@ -240,82 +271,108 @@ public class ChannelFilter {
 
     public static class Builder {
 
-        private final ChannelFilter filter = new ChannelFilter();
+        private Boolean hasGuild;
+        private boolean hasGuildPresent;
+        private long guildId;
+        private boolean guildIdPresent;
+        private long channelId;
+        private boolean channelIdPresent;
+        private Long threadId;
+        private boolean threadIdPresent;
+        private Boolean isThread;
+        private boolean isThreadPresent;
+        private boolean eewAlert;
+        private boolean eewAlertPresent;
+        private boolean eewPrediction;
+        private boolean eewPredictionPresent;
+        private boolean eewDecimation;
+        private boolean eewDecimationPresent;
+        private boolean quakeInfo;
+        private boolean quakeInfoPresent;
+        private boolean tsunami;
+        private boolean tsunamiPresent;
+        private SeismicIntensity intensity;
+        private boolean intensityPresent;
+        private long webhookId;
+        private boolean webhookIdPresent;
 
         public Builder hasGuild(boolean hasGuild) {
-            this.filter.hasGuild = hasGuild;
-            this.filter.hasGuildPresent = true;
+            this.hasGuild = hasGuild;
+            this.hasGuildPresent = true;
             return this;
         }
 
         public Builder guildId(long guildId) {
-            this.filter.guildId = guildId;
-            this.filter.guildIdPresent = true;
+            this.guildId = guildId;
+            this.guildIdPresent = true;
             return this;
         }
 
         public Builder channelId(long channelId) {
-            this.filter.channelId = channelId;
-            this.filter.channelIdPresent = true;
+            this.channelId = channelId;
+            this.channelIdPresent = true;
             return this;
         }
 
         public Builder threadId(Long threadId) {
-            this.filter.threadId = threadId;
-            this.filter.threadIdPresent = true;
+            this.threadId = threadId;
+            this.threadIdPresent = true;
             return this;
         }
 
         public Builder isThread(boolean isThread) {
-            this.filter.isThread = isThread;
-            this.filter.isThreadPresent = true;
+            this.isThread = isThread;
+            this.isThreadPresent = true;
             return this;
         }
 
         public Builder eewAlert(boolean eewAlert) {
-            this.filter.eewAlert = eewAlert;
-            this.filter.eewAlertPresent = true;
+            this.eewAlert = eewAlert;
+            this.eewAlertPresent = true;
             return this;
         }
 
         public Builder eewPrediction(boolean eewPrediction) {
-            this.filter.eewPrediction = eewPrediction;
-            this.filter.eewPredictionPresent = true;
+            this.eewPrediction = eewPrediction;
+            this.eewPredictionPresent = true;
             return this;
         }
 
         public Builder eewDecimation(boolean eewDecimation) {
-            this.filter.eewDecimation = eewDecimation;
-            this.filter.eewDecimationPresent = true;
+            this.eewDecimation = eewDecimation;
+            this.eewDecimationPresent = true;
             return this;
         }
 
         public Builder quakeInfo(boolean quakeInfo) {
-            this.filter.quakeInfo = quakeInfo;
-            this.filter.quakeInfoPresent = true;
+            this.quakeInfo = quakeInfo;
+            this.quakeInfoPresent = true;
             return this;
         }
 
         public Builder tsunami(boolean tsunami) {
-            this.filter.tsunami = tsunami;
-            this.filter.tsunamiPresent = true;
+            this.tsunami = tsunami;
+            this.tsunamiPresent = true;
             return this;
         }
 
         public Builder intensity(SeismicIntensity minIntensity) {
-            this.filter.intensity = minIntensity;
-            this.filter.intensityPresent = true;
+            this.intensity = minIntensity;
+            this.intensityPresent = true;
             return this;
         }
 
         public Builder webhookId(long webhookId) {
-            this.filter.webhookId = webhookId;
-            this.filter.webhookIdPresent = true;
+            this.webhookId = webhookId;
+            this.webhookIdPresent = true;
             return this;
         }
 
+        /**
+         * A new filter with the criteria set so far; later changes to this builder do not affect it.
+         */
         public ChannelFilter build() {
-            return this.filter;
+            return new ChannelFilter(this);
         }
     }
 
