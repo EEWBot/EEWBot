@@ -167,6 +167,78 @@ class EEWServiceWebhookSenderFallbackTest {
         verify(service).directSendMessagePassErrors(123L, messageSpec(PAGE_2));
     }
 
+    @Test
+    void webhookDeliveryBuildsOnlyItsLanguagesAndNoBotMessagesUntilAFallback() {
+        CountingEntity entity = new CountingEntity();
+        createService(FakeHttpClient.sendStatus(204, ""), "").sendMessage(ChannelFilter.builder().build(), entity);
+
+        assertThat(entity.webhookLangs).containsExactly("ja_jp");
+        assertThat(entity.messageLangs).isEmpty();
+    }
+
+    @Test
+    void botFallbackBuildsMessagesOncePerLanguage() throws Exception {
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(500, "failed").withAsyncStatuses(500);
+        DeliveryTarget first = new DeliveryTarget(1L, "ja_jp", WEBHOOK_URL);
+        DeliveryTarget second = new DeliveryTarget(2L, "ja_jp", "https://discord.com/api/webhooks/456/token");
+        EEWService service = spy(createService(httpClient,
+                filter -> new DeliveryPartition(Map.of(1L, first, 2L, second), Map.of())));
+        doReturn(Mono.empty()).when(service).directSendMessagePassErrors(anyLong(), any());
+        CountingEntity entity = new CountingEntity();
+
+        service.sendMessage(ChannelFilter.builder().build(), entity);
+
+        verify(service).directSendMessagePassErrors(eq(1L), any());
+        verify(service).directSendMessagePassErrors(eq(2L), any());
+        assertThat(entity.webhookLangs).containsExactly("ja_jp");
+        assertThat(entity.messageLangs).containsExactly("ja_jp");
+    }
+
+    @Test
+    void directDeliveryBuildsOnlyItsLanguagesAndNoWebhooks() {
+        EEWService service = spy(createService(FakeHttpClient.sendStatus(204, ""),
+                filter -> new DeliveryPartition(Map.of(), Map.of(
+                        1L, new DeliveryTarget(1L, "en_us", null),
+                        2L, new DeliveryTarget(2L, "en_us", null)))));
+        doReturn(Mono.empty()).when(service).directSendMessagePassErrors(anyLong(), any());
+        CountingEntity entity = new CountingEntity();
+
+        service.sendMessage(ChannelFilter.builder().build(), entity);
+
+        assertThat(entity.messageLangs).containsExactly("en_us");
+        assertThat(entity.webhookLangs).isEmpty();
+    }
+
+    private static class CountingEntity implements Entity {
+        private final List<String> messageLangs = new CopyOnWriteArrayList<>();
+        private final List<String> webhookLangs = new CopyOnWriteArrayList<>();
+
+        @Override
+        public List<PendingEmbed> createEmbeds(String lang, EmbedContext ctx, Supplier<IEmbedBuilder> factory) {
+            return List.of();
+        }
+
+        @Override
+        public List<MessageCreateSpec> createMessages(String lang, EmbedContext ctx) {
+            this.messageLangs.add(lang);
+            return List.of(messageSpec("fallback"));
+        }
+
+        @Override
+        public List<DiscordWebhook> createWebhooks(String lang, EmbedContext ctx) {
+            this.webhookLangs.add(lang);
+            return List.of(DiscordWebhook.builder().content("webhook").build());
+        }
+    }
+
+    private EEWService createService(FakeHttpClient httpClient, DestinationDeliveryRegistry registry) {
+        ConfigV2 config = new ConfigV2();
+        config.getWebhookSender().setAddress("http://webhook-sender.test");
+        I18n i18n = new I18n("ja_JP");
+        return new EEWService(null, registry, new RegistryDestinationCleanup(mock(DestinationAdminRegistry.class)),
+                "https://example.com/avatar.png", i18n, new EmbedContext(null, null, i18n), this.executor, httpClient, config);
+    }
+
     private EEWService createService(FakeHttpClient httpClient, String customHeader) {
         return createService(httpClient, customHeader, "http://webhook-sender.test");
     }
@@ -269,14 +341,6 @@ class EEWServiceWebhookSenderFallbackTest {
             request.getAsJsonObject().add("targets", replaced);
         }
         return requests;
-    }
-
-    private EEWService createService(FakeHttpClient httpClient, DestinationDeliveryRegistry registry) {
-        ConfigV2 config = new ConfigV2();
-        config.getWebhookSender().setAddress("http://webhook-sender.test");
-        I18n i18n = new I18n("ja_JP");
-        return new EEWService(null, registry, new RegistryDestinationCleanup(mock(DestinationAdminRegistry.class)),
-                "https://example.com/avatar.png", i18n, new EmbedContext(null, null, i18n), this.executor, httpClient, config);
     }
 
     private EEWService createService(FakeHttpClient httpClient, String customHeader, String senderAddress, DestinationCleanup cleanup) {

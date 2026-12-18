@@ -39,6 +39,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 public class EEWService {
@@ -136,37 +137,27 @@ public class EEWService {
     }
 
     public void sendMessage(final DeliveryPartition partition, final Entity entity) {
-        Map<String, List<MessageCreateSpec>> msgByLang = new HashMap<>();
-        this.i18n.getLanguages().keySet().forEach(lang -> msgByLang.put(lang, entity.createMessages(lang, this.embedContext)
-                .stream().map(message -> ImageRefreshButton.addTo(message, lang, this.i18n)).toList()));
+        Map<Long, DeliveryTarget> directChannels = partition.direct();
+        Map<Long, DeliveryTarget> webhookChannels = partition.webhook();
 
-        List<List<DiscordWebhookRequest>> webhookChunks = new ArrayList<>();
-        this.i18n.getLanguages().keySet().forEach(lang -> {
-            List<DiscordWebhook> webhooks = entity.createWebhooks(lang, this.embedContext);
-            for (int i = 0; i < webhooks.size(); i++) {
-                DiscordWebhook webhook = webhooks.get(i);
-                ImageRefreshButton.addTo(webhook, lang, this.i18n);
-                webhook.avatar_url = this.avatarUrl;
-                while (webhookChunks.size() <= i)
-                    webhookChunks.add(new ArrayList<>());
-                webhookChunks.get(i).add(new DiscordWebhookRequest(lang, webhook));
-            }
-        });
-
-        if (webhookChunks.size() > 1)
-            Log.logger.info("Entity does not fit in one message, splitting into {} messages", webhookChunks.size());
+        // Bot messages are built per language on first use: eagerly for direct channels below,
+        // and for webhook channels only if a webhook falls back to the bot.
+        Map<String, List<MessageCreateSpec>> msgByLang = new ConcurrentHashMap<>();
+        Function<String, List<MessageCreateSpec>> messages = lang -> lang == null || !this.i18n.getLanguages().containsKey(lang) ? null
+                : msgByLang.computeIfAbsent(lang, l -> entity.createMessages(l, this.embedContext)
+                .stream().map(message -> ImageRefreshButton.addTo(message, l, this.i18n)).toList());
 
         // Direct sends only subscribe, so start them before the webhook path, which blocks until its fan-out completes.
-        Map<Long, DeliveryTarget> directChannels = partition.direct();
         if (!directChannels.isEmpty()) {
             Log.logger.info("Sending message to {} channels", directChannels.size());
-            sendMessageD4J(directChannels, msgByLang);
+            sendMessageD4J(directChannels, messages);
         }
 
-        Map<Long, DeliveryTarget> webhookChannels = partition.webhook();
         if (!webhookChannels.isEmpty()) {
+            List<List<DiscordWebhookRequest>> webhookChunks = createWebhookChunks(entity, languagesOf(webhookChannels));
+
             WebhookFallback botFallback = (id, target, fromChunkIndex) ->
-                    sendMessagesInOrder(id, remainingMessages(msgByLang.get(target.lang()), fromChunkIndex))
+                    sendMessagesInOrder(id, remainingMessages(messages.apply(target.lang()), fromChunkIndex))
                             .onErrorResume(error -> Mono.empty()).subscribe();
 
             if (!this.webhookSenderClient.isConfigured()) {
@@ -178,6 +169,37 @@ public class EEWService {
                         sendWebhook(webhookChunks, fromChunkIndex, channels, botFallback));
             }
         }
+    }
+
+    private static Set<String> languagesOf(Map<Long, DeliveryTarget> channels) {
+        Set<String> langs = new HashSet<>();
+        for (DeliveryTarget target : channels.values())
+            langs.add(target.lang());
+        return langs;
+    }
+
+    /**
+     * Webhook payloads, chunk by chunk, for the given languages only (in the i18n language order).
+     */
+    private List<List<DiscordWebhookRequest>> createWebhookChunks(Entity entity, Set<String> langs) {
+        List<List<DiscordWebhookRequest>> webhookChunks = new ArrayList<>();
+        for (String lang : this.i18n.getLanguages().keySet()) {
+            if (!langs.contains(lang))
+                continue;
+            List<DiscordWebhook> webhooks = entity.createWebhooks(lang, this.embedContext);
+            for (int i = 0; i < webhooks.size(); i++) {
+                DiscordWebhook webhook = webhooks.get(i);
+                ImageRefreshButton.addTo(webhook, lang, this.i18n);
+                webhook.avatar_url = this.avatarUrl;
+                while (webhookChunks.size() <= i)
+                    webhookChunks.add(new ArrayList<>());
+                webhookChunks.get(i).add(new DiscordWebhookRequest(lang, webhook));
+            }
+        }
+
+        if (webhookChunks.size() > 1)
+            Log.logger.info("Entity does not fit in one message, splitting into {} messages", webhookChunks.size());
+        return webhookChunks;
     }
 
     Flux<Message> sendMessagesInOrder(long channelId, List<MessageCreateSpec> specs) {
@@ -204,10 +226,10 @@ public class EEWService {
         }
     }
 
-    private void sendMessageD4J(Map<Long, DeliveryTarget> channels, Map<String, List<MessageCreateSpec>> msgByLang) {
+    private void sendMessageD4J(Map<Long, DeliveryTarget> channels, Function<String, List<MessageCreateSpec>> msgByLang) {
         List<Long> erroredChannels = new ArrayList<>();
         Flux.merge(channels.entrySet().stream()
-                        .map(entry -> sendMessagesInOrder(entry.getKey(), msgByLang.get(entry.getValue().lang()))
+                        .map(entry -> sendMessagesInOrder(entry.getKey(), msgByLang.apply(entry.getValue().lang()))
                                 .doOnError(ClientException.class, err -> {
                                     if ((err.getStatus() == HttpResponseStatus.NOT_FOUND || err.getStatus() == HttpResponseStatus.FORBIDDEN)) {
                                         synchronized (erroredChannels) {
