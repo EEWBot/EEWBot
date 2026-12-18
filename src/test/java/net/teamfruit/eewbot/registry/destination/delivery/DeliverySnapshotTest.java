@@ -31,6 +31,32 @@ class DeliverySnapshotTest {
         assertThat(partition.direct()).isEmpty();
     }
 
+    @Test
+    void matchingAnySingleFilterKeepsThePreSerializedFastPath() {
+        DeliverySnapshot snapshot = new DeliverySnapshot(1L, List.of(
+                dc(1L, 1L, null, null, true, false, false, false, false, SeismicIntensity.ONE, "ja_jp", ChannelWebhook.of(1L, "a")),
+                dc(2L, 2L, null, null, false, true, false, false, false, SeismicIntensity.ONE, "ja_jp", ChannelWebhook.of(2L, "b")),
+                dc(3L, 3L, null, null, true, false, false, false, false, SeismicIntensity.ONE, "ja_jp", null)));
+        DestinationDeliveryRegistry registry = filter -> org.mockito.Mockito.spy(snapshot.getPartitionedByWebhook(filter));
+
+        // A cancellation of an EEW delivered only as a warning classifies to one filter.
+        List<ChannelFilter> warningOnly = net.teamfruit.eewbot.EEWFilterClassifier.classifyDmdataCancellation(
+                new net.teamfruit.eewbot.entity.dmdata.DmdataEEWUpdate.DeliveryHistory(SeismicIntensity.FOUR, null));
+        assertThat(warningOnly).hasSize(1);
+        DeliveryPartition single = registry.getDeliveryChannelsMatchingAny(warningOnly);
+        assertThat(single.webhookSenderTargets()).isNotNull();
+        assertThat(single.webhookCount()).isEqualTo(1);
+        org.mockito.Mockito.verify(single, org.mockito.Mockito.never()).webhook();
+        assertThat(single.direct()).containsOnlyKeys(3L);
+
+        // Several filters are still unioned through the generic path.
+        DeliveryPartition both = registry.getDeliveryChannelsMatchingAny(List.of(
+                ChannelFilter.builder().eewAlert(true).build(), ChannelFilter.builder().eewPrediction(true).build()));
+        assertThat(both.webhookSenderTargets()).isNull();
+        assertThat(both.webhook()).containsOnlyKeys(1L, 2L);
+        assertThat(both.direct()).containsOnlyKeys(3L);
+    }
+
     private static DeliverySnapshot.DeliveryChannel dc(long targetId, long channelId, Long threadId, Long guildId,
                                                        boolean eewAlert, boolean eewPrediction, boolean eewDecimation, boolean quakeInfo,
                                                        boolean tsunami, SeismicIntensity minIntensity, String lang, ChannelWebhook webhook) {
