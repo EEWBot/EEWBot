@@ -7,8 +7,10 @@ import java.util.List;
 
 public record WebhookSenderRequest(List<String> targets, DiscordWebhook body, int retry_limit) {
 
+    public static final int DEFAULT_RETRY_LIMIT = 10;
+
     public WebhookSenderRequest(List<String> targets, DiscordWebhook body) {
-        this(targets, body, 10);
+        this(targets, body, DEFAULT_RETRY_LIMIT);
     }
 
     public static WebhookSenderRequest from(DiscordWebhookRequest request) {

@@ -11,7 +11,14 @@ import net.teamfruit.eewbot.registry.config.ConfigV2;
 import net.teamfruit.eewbot.registry.destination.DestinationAdminRegistry;
 import net.teamfruit.eewbot.registry.destination.DestinationCleanup;
 import net.teamfruit.eewbot.registry.destination.store.RegistryDestinationCleanup;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
+import net.teamfruit.eewbot.entity.SeismicIntensity;
+import net.teamfruit.eewbot.registry.destination.DestinationDeliveryRegistry;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliveryPartition;
+import net.teamfruit.eewbot.registry.destination.delivery.DeliverySnapshot;
+import net.teamfruit.eewbot.registry.destination.model.ChannelWebhook;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliveryTarget;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 import org.junit.jupiter.api.AfterEach;
@@ -182,6 +189,59 @@ class EEWServiceWebhookSenderFallbackTest {
             verify(cleanup).webhooksUnavailable(Map.of(123L, new DeliveryTarget(123L, "ja_jp", WEBHOOK_URL)));
             verifyNoMoreInteractions(cleanup);
         } else verifyNoInteractions(cleanup);
+    }
+
+    @Test
+    void preSerializedSenderTargetsProduceTheSameRequestsAsTheGenericEncoder() throws Exception {
+        List<DeliverySnapshot.DeliveryChannel> channels = new ArrayList<>();
+        SeismicIntensity[] intensities = SeismicIntensity.values();
+        for (int i = 0; i < 40; i++) {
+            ChannelWebhook webhook = i % 5 == 0 ? null : ChannelWebhook.of(1000L + i, "tok" + i, i % 3 == 1 ? 9000L + i : null);
+            channels.add(new DeliverySnapshot.DeliveryChannel(i, i, null, null,
+                    i % 2 == 0, i % 3 != 0, i % 4 == 0, true, false,
+                    i % 11 == 0 ? null : intensities[i % intensities.length], i % 7 == 0 ? "en_us" : "ja_jp", webhook));
+        }
+        DeliverySnapshot snapshot = new DeliverySnapshot(1L, channels);
+        ChannelFilter filter = EEWFilterClassifier.classifyEEW(false, false, SeismicIntensity.FIVE_MINUS);
+        assertThat(snapshot.getPartitionedByWebhook(filter).webhookSenderTargets()).isNotNull();
+
+        FakeHttpClient fast = FakeHttpClient.sendStatus(204, "");
+        createService(fast, snapshot::getPartitionedByWebhook).sendMessage(filter, twoPageEntity());
+        FakeHttpClient generic = FakeHttpClient.sendStatus(204, "");
+        createService(generic, f -> {
+            DeliveryPartition partition = snapshot.getPartitionedByWebhook(f);
+            return new DeliveryPartition(partition.webhook(), partition.direct());
+        }).sendMessage(filter, twoPageEntity());
+
+        assertThat(fast.sentRequests).hasSize(2).hasSameSizeAs(generic.sentRequests);
+        for (int i = 0; i < fast.sentRequests.size(); i++) {
+            String fastBody = bodyOf(fast.sentRequests.get(i));
+            assertThat(fastBody).contains("thread_id\\u003d");
+            assertThat(normalizeSenderBody(fastBody)).isEqualTo(normalizeSenderBody(bodyOf(generic.sentRequests.get(i))));
+        }
+    }
+
+    /** Targets order is irrelevant to webhook-sender. */
+    private static JsonElement normalizeSenderBody(String body) {
+        JsonArray requests = JsonParser.parseString(body).getAsJsonArray();
+        for (JsonElement request : requests) {
+            JsonArray targets = request.getAsJsonObject().getAsJsonArray("targets");
+            List<String> sorted = new ArrayList<>();
+            targets.forEach(t -> sorted.add(t.getAsString()));
+            Collections.sort(sorted);
+            JsonArray replaced = new JsonArray();
+            sorted.forEach(replaced::add);
+            request.getAsJsonObject().add("targets", replaced);
+        }
+        return requests;
+    }
+
+    private EEWService createService(FakeHttpClient httpClient, DestinationDeliveryRegistry registry) {
+        ConfigV2 config = new ConfigV2();
+        config.getWebhookSender().setAddress("http://webhook-sender.test");
+        I18n i18n = new I18n("ja_JP");
+        return new EEWService(null, registry, new RegistryDestinationCleanup(mock(DestinationAdminRegistry.class)),
+                "https://example.com/avatar.png", i18n, new EmbedContext(null, null, i18n), this.executor, httpClient, config);
     }
 
     private EEWService createService(FakeHttpClient httpClient, String customHeader, String senderAddress, DestinationCleanup cleanup) {

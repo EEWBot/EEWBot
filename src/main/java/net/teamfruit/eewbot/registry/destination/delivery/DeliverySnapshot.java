@@ -53,32 +53,51 @@ public final class DeliverySnapshot {
     private final long revision;
     private final Map<Long, DeliveryChannel> byTargetId;
 
-    // Pre-computed indexes for efficient lookup
-    private final List<Long> targetsWithWebhook;
-    private final List<Long> targetsWithoutWebhook;
+    // Flat, pre-partitioned arrays: the delivery path only walks these, never the map.
+    private final DeliveryChannel[] webhookChannels;
+    private final DeliveryTarget[] webhookTargets;
+    private final DeliveryChannel[] directChannels;
+    private final DeliveryTarget[] directTargets;
+
+    private final WebhookTargetsIndex webhookTargetsIndex;
 
     public DeliverySnapshot(long revision, List<DeliveryChannel> channels) {
         this.revision = revision;
 
-        // Build main lookup map
-        Map<Long, DeliveryChannel> targetMap = new HashMap<>();
+        // A duplicated targetId keeps its first position and its last value, as the map always did.
+        Map<Long, DeliveryChannel> targetMap = new LinkedHashMap<>(capacityFor(channels.size()));
         for (DeliveryChannel channel : channels) {
             targetMap.put(channel.targetId(), channel);
         }
         this.byTargetId = Collections.unmodifiableMap(targetMap);
 
-        // Build webhook presence partitions
-        List<Long> withWebhook = new ArrayList<>();
-        List<Long> withoutWebhook = new ArrayList<>();
-        for (DeliveryChannel channel : channels) {
+        List<DeliveryChannel> withWebhook = new ArrayList<>();
+        List<DeliveryChannel> withoutWebhook = new ArrayList<>();
+        for (DeliveryChannel channel : targetMap.values()) {
             if (channel.webhook() != null) {
-                withWebhook.add(channel.targetId());
+                withWebhook.add(channel);
             } else {
-                withoutWebhook.add(channel.targetId());
+                withoutWebhook.add(channel);
             }
         }
-        this.targetsWithWebhook = Collections.unmodifiableList(withWebhook);
-        this.targetsWithoutWebhook = Collections.unmodifiableList(withoutWebhook);
+        this.webhookChannels = withWebhook.toArray(new DeliveryChannel[0]);
+        this.webhookTargets = toTargets(this.webhookChannels);
+        this.directChannels = withoutWebhook.toArray(new DeliveryChannel[0]);
+        this.directTargets = toTargets(this.directChannels);
+
+        this.webhookTargetsIndex = new WebhookTargetsIndex(this.webhookChannels);
+    }
+
+    private static DeliveryTarget[] toTargets(DeliveryChannel[] channels) {
+        DeliveryTarget[] targets = new DeliveryTarget[channels.length];
+        for (int i = 0; i < channels.length; i++) {
+            targets[i] = channels[i].toDeliveryTarget(channels[i].targetId());
+        }
+        return targets;
+    }
+
+    static int capacityFor(int size) {
+        return (int) Math.min(Integer.MAX_VALUE, (long) Math.ceil(size / 0.75d) + 1);
     }
 
     public long getRevision() {
@@ -95,28 +114,28 @@ public final class DeliverySnapshot {
 
     /**
      * Get channels partitioned by webhook presence, applying the given filter.
+     * For the filters EEW, quake info and tsunami delivery use, the partition also carries
+     * the webhook-sender {@code targets} already serialized per language.
      */
     public DeliveryPartition getPartitionedByWebhook(ChannelFilter filter) {
-        Map<Long, DeliveryTarget> withWebhook = new HashMap<>();
-        Map<Long, DeliveryTarget> withoutWebhook = new HashMap<>();
-
-        for (long targetId : this.targetsWithWebhook) {
-            DeliveryChannel channel = this.byTargetId.get(targetId);
-            if (filter == null || filter.test(channel)) {
-                withWebhook.put(targetId, channel.toDeliveryTarget(targetId));
-            }
-        }
-
-        for (long targetId : this.targetsWithoutWebhook) {
-            DeliveryChannel channel = this.byTargetId.get(targetId);
-            if (filter == null || filter.test(channel)) {
-                withoutWebhook.put(targetId, channel.toDeliveryTarget(targetId));
-            }
-        }
-
         return new DeliveryPartition(
-                Collections.unmodifiableMap(withWebhook),
-                Collections.unmodifiableMap(withoutWebhook)
+                select(this.webhookChannels, this.webhookTargets, filter),
+                select(this.directChannels, this.directTargets, filter),
+                this.webhookTargetsIndex.lookup(filter)
         );
+    }
+
+    private static Map<Long, DeliveryTarget> select(DeliveryChannel[] channels, DeliveryTarget[] targets, ChannelFilter filter) {
+        if (channels.length == 0) {
+            return Map.of();
+        }
+        Map<Long, DeliveryTarget> selected = new HashMap<>(capacityFor(channels.length));
+        for (int i = 0; i < channels.length; i++) {
+            if (filter == null || filter.test(channels[i])) {
+                DeliveryTarget target = targets[i];
+                selected.put(target.targetId(), target);
+            }
+        }
+        return Collections.unmodifiableMap(selected);
     }
 }

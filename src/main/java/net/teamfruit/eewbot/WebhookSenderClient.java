@@ -36,6 +36,13 @@ public final class WebhookSenderClient {
         return this.httpClient.send(sendRequest(requests), HttpResponse.BodyHandlers.ofString());
     }
 
+    /**
+     * Send an already serialized JSON array of webhook-sender requests.
+     */
+    public HttpResponse<String> send(byte[] requestsJson) throws IOException, InterruptedException {
+        return this.httpClient.send(sendRequest(HttpRequest.BodyPublishers.ofByteArray(requestsJson)), HttpResponse.BodyHandlers.ofString());
+    }
+
     public int sendSingle(WebhookSenderRequest request) throws IOException, InterruptedException {
         return this.httpClient.send(sendRequest(List.of(request)), HttpResponse.BodyHandlers.discarding()).statusCode();
     }
@@ -45,9 +52,13 @@ public final class WebhookSenderClient {
     }
 
     private HttpRequest sendRequest(List<WebhookSenderRequest> requests) {
+        return sendRequest(HttpRequest.BodyPublishers.ofString(Codecs.GSON.toJson(requests)));
+    }
+
+    private HttpRequest sendRequest(HttpRequest.BodyPublisher body) {
         return request("/api/send")
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(Codecs.GSON.toJson(requests)))
+                .POST(body)
                 .build();
     }
 

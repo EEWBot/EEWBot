@@ -19,18 +19,22 @@ import net.teamfruit.eewbot.registry.destination.DestinationCleanup;
 import net.teamfruit.eewbot.registry.destination.DestinationDeliveryRegistry;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliveryPartition;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliveryTarget;
+import net.teamfruit.eewbot.registry.destination.delivery.WebhookSenderTargets;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.MDC;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
@@ -138,7 +142,7 @@ public class EEWService {
                 sendWebhook(webhookChunks, 0, webhookChannels, botFallback);
             } else {
                 Log.logger.info("Sending webhook message to {} channels via webhook sender", webhookChannels.size());
-                sendWebhookSender(webhookChunks, webhookChannels, (channels, fromChunkIndex) ->
+                sendWebhookSender(webhookChunks, webhookChannels, partition.webhookSenderTargets(), (channels, fromChunkIndex) ->
                         sendWebhook(webhookChunks, fromChunkIndex, channels, botFallback));
             }
         }
@@ -290,25 +294,23 @@ public class EEWService {
         }
     }
 
-    private void sendWebhookSender(List<List<DiscordWebhookRequest>> webhookChunks, Map<Long, DeliveryTarget> webhookChannels, SenderFallback onError) {
-        Map<String, List<String>> targetsByLang = webhookChannels.values().stream()
+    private void sendWebhookSender(List<List<DiscordWebhookRequest>> webhookChunks, Map<Long, DeliveryTarget> webhookChannels,
+                                   @Nullable WebhookSenderTargets preSerializedTargets, SenderFallback onError) {
+        Map<String, List<String>> targetsByLang = preSerializedTargets != null ? null : webhookChannels.values().stream()
                 .collect(Collectors.groupingBy(
                         DeliveryTarget::lang,
                         Collectors.mapping(DeliveryTarget::webhookUrl, Collectors.toList())
                 ));
 
         for (int chunkIndex = 0; chunkIndex < webhookChunks.size(); chunkIndex++) {
-            List<WebhookSenderRequest> senderRequests = webhookChunks.get(chunkIndex).stream()
-                    .peek(webhookRequest -> webhookRequest.getTargets()
-                            .addAll(targetsByLang.getOrDefault(webhookRequest.getLang(), Collections.emptyList())))
-                    .filter(webhookRequest -> !webhookRequest.getTargets().isEmpty())
-                    .map(WebhookSenderRequest::from)
-                    .collect(Collectors.toList());
-
-            if (senderRequests.isEmpty())
-                continue;
-
+            List<DiscordWebhookRequest> chunk = webhookChunks.get(chunkIndex);
             try {
+                byte[] senderRequests = preSerializedTargets != null
+                        ? encodeSenderRequests(chunk, preSerializedTargets)
+                        : encodeSenderRequests(chunk, targetsByLang);
+                if (senderRequests == null)
+                    continue;
+
                 HttpResponse<String> response = this.webhookSenderClient.send(senderRequests);
                 if (response.statusCode() < 200 || response.statusCode() >= 300) {
                     Log.logger.error("Failed to send message to webhook sender: {} {}", response.statusCode(), LogSanitizer.maskDiscordWebhookUrlsInText(response.body()));
@@ -327,6 +329,45 @@ public class EEWService {
                 return;
             }
         }
+    }
+
+    private static byte[] encodeSenderRequests(List<DiscordWebhookRequest> chunk, Map<String, List<String>> targetsByLang) {
+        List<WebhookSenderRequest> requests = new ArrayList<>(chunk.size());
+        for (DiscordWebhookRequest webhookRequest : chunk) {
+            List<String> targets = targetsByLang.getOrDefault(webhookRequest.getLang(), Collections.emptyList());
+            if (!targets.isEmpty())
+                requests.add(new WebhookSenderRequest(targets, webhookRequest.getWebhook()));
+        }
+        return requests.isEmpty() ? null : Codecs.GSON.toJson(requests).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static final byte[] SENDER_REQUEST_TARGETS = "{\"targets\":[".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SENDER_REQUEST_BODY = "],\"body\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SENDER_REQUEST_RETRY_LIMIT = (",\"retry_limit\":" + WebhookSenderRequest.DEFAULT_RETRY_LIMIT + "}")
+            .getBytes(StandardCharsets.US_ASCII);
+
+    /**
+     * Same JSON as {@link #encodeSenderRequests(List, Map)}, but splices in targets serialized when the snapshot was built.
+     */
+    private static byte[] encodeSenderRequests(List<DiscordWebhookRequest> chunk, WebhookSenderTargets targets) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write('[');
+        boolean empty = true;
+        for (DiscordWebhookRequest webhookRequest : chunk) {
+            String lang = webhookRequest.getLang();
+            if (targets.isEmpty(lang))
+                continue;
+            if (!empty)
+                out.write(',');
+            out.writeBytes(SENDER_REQUEST_TARGETS);
+            targets.writeTo(lang, out);
+            out.writeBytes(SENDER_REQUEST_BODY);
+            out.writeBytes(Codecs.GSON.toJson(webhookRequest.getWebhook()).getBytes(StandardCharsets.UTF_8));
+            out.writeBytes(SENDER_REQUEST_RETRY_LIMIT);
+            empty = false;
+        }
+        out.write(']');
+        return empty ? null : out.toByteArray();
     }
 
     Mono<Message> directSendMessagePassErrors(long channelId, MessageCreateSpec spec) {
