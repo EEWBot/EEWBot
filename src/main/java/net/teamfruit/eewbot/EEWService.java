@@ -37,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -58,6 +59,11 @@ public class EEWService {
      * Targets per webhook-sender request. Small enough that webhook-sender can start posting right away.
      */
     static final int SENDER_TARGETS_PER_REQUEST = 250;
+    /**
+     * webhook-sender requests in flight at once. Each accepts its batch in milliseconds, so a few warm connections
+     * carry every batch without opening (and, over https, handshaking) one connection per batch.
+     */
+    static final int SENDER_MAX_CONCURRENT_REQUESTS = 6;
 
     private final GatewayDiscordClient gateway;
     private final String avatarUrl;
@@ -342,10 +348,12 @@ public class EEWService {
     }
 
     /**
-     * Send through webhook-sender in batches of at most {@link #SENDER_TARGETS_PER_REQUEST} targets, all in flight at once.
+     * Send through webhook-sender in batches of at most {@link #SENDER_TARGETS_PER_REQUEST} targets,
+     * at most {@link #SENDER_MAX_CONCURRENT_REQUESTS} at a time.
      * webhook-sender starts posting to Discord as soon as the first small batch arrives, instead of after parsing one
      * request with every target. Each batch sends its pages in order and, if one fails, falls back for its own channels
-     * only, from that page on.
+     * only, from that page on. The first failure also stops sending further batches: they fall back at once rather
+     * than each waiting out a timeout from a failing sender.
      */
     private void sendWebhookSender(List<List<DiscordWebhookRequest>> webhookChunks, DeliveryPartition partition, SenderFallback onError) {
         List<Map<String, byte[]>> webhookJsonByChunkAndLang = new ArrayList<>(webhookChunks.size());
@@ -366,16 +374,15 @@ public class EEWService {
             return;
         }
 
-        Map<String, String> mdcCtx = MDC.getCopyOfContextMap();
-        AtomicInteger requests = new AtomicInteger();
-        int[] currentChunk = new int[batches.size()];
-        List<CompletableFuture<Integer>> results = new ArrayList<>(batches.size());
-        for (int b = 0; b < batches.size(); b++)
-            results.add(sendSenderBatch(batches.get(b), webhookJsonByChunkAndLang, 0, currentChunk, b, requests, mdcCtx));
+        SenderRun run = new SenderRun(batches, webhookJsonByChunkAndLang, MDC.getCopyOfContextMap());
+        int lanes = Math.min(SENDER_MAX_CONCURRENT_REQUESTS, batches.size());
+        List<CompletableFuture<Void>> laneFutures = new ArrayList<>(lanes);
+        for (int i = 0; i < lanes; i++)
+            laneFutures.add(runSenderLane(run));
 
         boolean interrupted = false;
         try {
-            CompletableFuture.allOf(results.toArray(new CompletableFuture[0])).get();
+            CompletableFuture.allOf(laneFutures.toArray(new CompletableFuture[0])).get();
         } catch (InterruptedException e) {
             Log.logger.error("Interrupted while sending messages to webhook sender", e);
             interrupted = true;
@@ -383,14 +390,17 @@ public class EEWService {
             Log.logger.error("Failed to send message to webhook sender", e);
         }
 
-        // Batches still in flight after an interrupt fall back from the chunk they were sending.
+        // Failed batches fall back from the chunk they failed at; batches never sent (after a failure stopped
+        // dispatching) or still in flight (after an interrupt) from the chunk they had reached.
         Map<Integer, Map<Long, DeliveryTarget>> failedFrom = new TreeMap<>();
         int failedBatches = 0;
+        int unsentBatches = 0;
         for (int b = 0; b < batches.size(); b++) {
-            CompletableFuture<Integer> result = results.get(b);
             int fromChunk;
-            synchronized (currentChunk) {
-                fromChunk = result.isDone() && !result.isCompletedExceptionally() ? result.join() : currentChunk[b];
+            synchronized (run) {
+                fromChunk = run.outcome[b] != SenderRun.PENDING ? run.outcome[b] : run.currentChunk[b];
+                if (run.outcome[b] == SenderRun.PENDING && !run.started[b])
+                    unsentBatches++;
             }
             if (fromChunk < 0)
                 continue;
@@ -404,9 +414,10 @@ public class EEWService {
         }
 
         if (failedBatches == 0) {
-            Log.logger.info("Sent message to webhook sender in {} request(s) of {} batch(es)", requests.get(), batches.size());
+            Log.logger.info("Sent message to webhook sender in {} request(s) of {} batch(es)", run.requests.get(), batches.size());
         } else {
-            Log.logger.warn("Webhook sender failed for {} of {} batch(es); falling back to direct webhooks", failedBatches, batches.size());
+            Log.logger.warn("Webhook sender failed for {} of {} batch(es) ({} not sent after the first failure); falling back to direct webhooks",
+                    failedBatches, batches.size(), unsentBatches);
             failedFrom.forEach((fromChunk, channels) -> onError.onFailed(channels, fromChunk));
         }
         if (interrupted)
@@ -414,13 +425,69 @@ public class EEWService {
     }
 
     /**
+     * State of one webhook-sender delivery, shared by its lanes. Arrays are guarded by the instance's monitor.
+     */
+    private static final class SenderRun {
+        static final int PENDING = Integer.MIN_VALUE;
+
+        final List<WebhookSenderBatch> batches;
+        final List<Map<String, byte[]>> webhookJsonByChunkAndLang;
+        final Map<String, String> mdcCtx;
+        final AtomicInteger nextBatch = new AtomicInteger();
+        final AtomicInteger requests = new AtomicInteger();
+        /**
+         * Set by the first failed batch: a sender that rejects or stalls one batch is assumed to fail the rest, so
+         * they fall back right away instead of each waiting out its own timeout behind the concurrency limit.
+         */
+        final AtomicBoolean failed = new AtomicBoolean();
+        final boolean[] started;
+        /** Chunk each batch is sending (0 until it starts). */
+        final int[] currentChunk;
+        /** Chunk each batch failed at, -1 when it succeeded, {@link #PENDING} until it ends. */
+        final int[] outcome;
+
+        SenderRun(List<WebhookSenderBatch> batches, List<Map<String, byte[]>> webhookJsonByChunkAndLang, Map<String, String> mdcCtx) {
+            this.batches = batches;
+            this.webhookJsonByChunkAndLang = webhookJsonByChunkAndLang;
+            this.mdcCtx = mdcCtx;
+            this.started = new boolean[batches.size()];
+            this.currentChunk = new int[batches.size()];
+            this.outcome = new int[batches.size()];
+            Arrays.fill(this.outcome, PENDING);
+        }
+    }
+
+    /**
+     * One lane: sends batches one at a time, taking the next unsent one when its current batch ends,
+     * so at most {@link #SENDER_MAX_CONCURRENT_REQUESTS} requests are in flight over warm connections.
+     */
+    private CompletableFuture<Void> runSenderLane(SenderRun run) {
+        if (run.failed.get())
+            return CompletableFuture.completedFuture(null);
+        int batchIndex = run.nextBatch.getAndIncrement();
+        if (batchIndex >= run.batches.size())
+            return CompletableFuture.completedFuture(null);
+        synchronized (run) {
+            run.started[batchIndex] = true;
+        }
+        return sendSenderBatch(run, batchIndex, 0).thenCompose(failedAt -> {
+            synchronized (run) {
+                run.outcome[batchIndex] = failedAt;
+            }
+            if (failedAt >= 0)
+                run.failed.set(true);
+            return runSenderLane(run);
+        });
+    }
+
+    /**
      * Send the batch's pages from {@code fromChunk} on, one after another.
      *
      * @return a future of the chunk index the batch failed at, or -1 when every page was accepted; never exceptional
      */
-    private CompletableFuture<Integer> sendSenderBatch(WebhookSenderBatch batch, List<Map<String, byte[]>> webhookJsonByChunkAndLang,
-                                                      int fromChunk, int[] currentChunk, int batchIndex, AtomicInteger requests,
-                                                      Map<String, String> mdcCtx) {
+    private CompletableFuture<Integer> sendSenderBatch(SenderRun run, int batchIndex, int fromChunk) {
+        WebhookSenderBatch batch = run.batches.get(batchIndex);
+        List<Map<String, byte[]>> webhookJsonByChunkAndLang = run.webhookJsonByChunkAndLang;
         int chunk = fromChunk;
         while (chunk < webhookJsonByChunkAndLang.size() && !webhookJsonByChunkAndLang.get(chunk).containsKey(batch.lang()))
             chunk++;
@@ -428,16 +495,17 @@ public class EEWService {
             return CompletableFuture.completedFuture(-1);
 
         final int chunkIndex = chunk;
-        synchronized (currentChunk) {
-            currentChunk[batchIndex] = chunkIndex;
+        synchronized (run) {
+            run.currentChunk[batchIndex] = chunkIndex;
         }
         CompletableFuture<HttpResponse<String>> response;
         try {
-            requests.incrementAndGet();
+            run.requests.incrementAndGet();
             response = this.webhookSenderClient.sendAsync(batch, webhookJsonByChunkAndLang.get(chunkIndex).get(batch.lang()));
         } catch (Exception e) {
             response = CompletableFuture.failedFuture(e);
         }
+        Map<String, String> mdcCtx = run.mdcCtx;
         return response.handle((res, ex) -> {
             Map<String, String> prev = MDC.getCopyOfContextMap();
             if (mdcCtx != null) MDC.setContextMap(mdcCtx);
@@ -458,7 +526,7 @@ public class EEWService {
                 else MDC.clear();
             }
         }).thenCompose(accepted -> accepted
-                ? sendSenderBatch(batch, webhookJsonByChunkAndLang, chunkIndex + 1, currentChunk, batchIndex, requests, mdcCtx)
+                ? sendSenderBatch(run, batchIndex, chunkIndex + 1)
                 : CompletableFuture.completedFuture(chunkIndex));
     }
 

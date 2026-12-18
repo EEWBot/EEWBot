@@ -32,14 +32,20 @@ public final class WebhookSenderClient {
     private final String[] header;
 
     /**
-     * A client with its own HTTP/1.1 connection pool. webhook-sender is usually reached over plain http://,
-     * where the default HTTP/2 client would offer an h2c upgrade on every new connection.
+     * A client with its own connection pool for webhook-sender: HTTP/1.1 over plain http://, where the default
+     * HTTP/2 client would offer an h2c upgrade on every new connection, and HTTP/2 over https://.
      */
     public WebhookSenderClient(ConfigV2.WebhookSender config) {
         this(HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_1_1)
+                .version(httpVersionFor(config.getAddress()))
                 .connectTimeout(Duration.ofSeconds(10))
                 .build(), config);
+    }
+
+    static HttpClient.Version httpVersionFor(String address) {
+        if (StringUtils.isNotEmpty(address) && "https".equalsIgnoreCase(URI.create(address).getScheme()))
+            return HttpClient.Version.HTTP_2;
+        return HttpClient.Version.HTTP_1_1;
     }
 
     public WebhookSenderClient(HttpClient httpClient, ConfigV2.WebhookSender config) {

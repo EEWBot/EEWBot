@@ -318,33 +318,71 @@ class EEWServiceWebhookSenderFallbackTest {
     }
 
     @Test
-    void webhookSenderTargetsAreSentInBatchesAndOnlyAFailedBatchFallsBack() throws Exception {
-        int channelCount = EEWService.SENDER_TARGETS_PER_REQUEST * 2 + 10;
-        Map<Long, DeliveryTarget> webhook = new HashMap<>();
-        for (long id = 0; id < channelCount; id++)
-            webhook.put(id, new DeliveryTarget(id, "ja_jp", "https://discord.com/api/webhooks/" + (1000 + id) + "/tok"));
-        // Requests complete synchronously in batch order here: the second of three batches fails.
-        FakeHttpClient httpClient = FakeHttpClient.sendStatuses(204, 500, 204);
+    void webhookSenderTargetsAreSentInBatchesAndBatchesAcceptedBeforeAFailureDoNotFallBack() throws Exception {
+        Map<Long, DeliveryTarget> webhook = webhookTargets(EEWService.SENDER_TARGETS_PER_REQUEST * 2 + 10);
+        // Requests complete synchronously here, so batches go one after another: the second fails,
+        // which also stops the third from being sent.
+        FakeHttpClient httpClient = FakeHttpClient.sendStatuses(204, 500);
         createService(httpClient, filter -> new DeliveryPartition(webhook, Map.of()))
                 .sendMessage(ChannelFilter.builder().build(), testEntity());
 
-        assertThat(httpClient.sentRequests).hasSize(3);
-        List<List<String>> targets = new ArrayList<>();
-        for (HttpRequest request : httpClient.sentRequests) {
-            JsonArray requests = JsonParser.parseString(bodyOf(request)).getAsJsonArray();
-            assertThat(requests).hasSize(1);
-            assertThat(requests.get(0).getAsJsonObject().get("retry_limit").getAsInt()).isEqualTo(10);
-            List<String> urls = new ArrayList<>();
-            requests.get(0).getAsJsonObject().getAsJsonArray("targets").forEach(t -> urls.add(t.getAsString()));
-            assertThat(urls).hasSizeLessThanOrEqualTo(EEWService.SENDER_TARGETS_PER_REQUEST);
-            targets.add(urls);
-        }
-        assertThat(targets.stream().flatMap(List::stream).toList())
-                .containsExactlyInAnyOrderElementsOf(webhook.values().stream().map(DeliveryTarget::webhookUrl).toList());
+        assertThat(httpClient.sentRequests).hasSize(2);
+        List<String> accepted = senderTargets(httpClient.sentRequests.get(0));
+        assertThat(accepted).hasSize(EEWService.SENDER_TARGETS_PER_REQUEST);
+        assertThat(senderTargets(httpClient.sentRequests.get(1))).hasSizeLessThanOrEqualTo(EEWService.SENDER_TARGETS_PER_REQUEST);
 
-        // Only the failed batch's channels are resent directly.
+        // Every channel but the accepted batch's is sent directly, once.
+        List<String> expectedDirect = webhook.values().stream().map(DeliveryTarget::webhookUrl)
+                .filter(url -> !accepted.contains(url)).toList();
         assertThat(httpClient.asyncRequests.stream().map(r -> r.uri().toString()).toList())
-                .containsExactlyInAnyOrderElementsOf(targets.get(1));
+                .containsExactlyInAnyOrderElementsOf(expectedDirect);
+    }
+
+    @Test
+    void webhookSenderRequestsAreLimitedToTheConcurrencyBound() throws Exception {
+        int batches = 20;
+        Map<Long, DeliveryTarget> webhook = webhookTargets(EEWService.SENDER_TARGETS_PER_REQUEST * batches);
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(204, "").withSenderDelay(20);
+        createService(httpClient, filter -> new DeliveryPartition(webhook, Map.of()))
+                .sendMessage(ChannelFilter.builder().build(), testEntity());
+
+        assertThat(httpClient.sentRequests).hasSize(batches);
+        assertThat(httpClient.maxSenderInFlight).hasValue(EEWService.SENDER_MAX_CONCURRENT_REQUESTS);
+        List<String> sent = new ArrayList<>();
+        for (HttpRequest request : httpClient.sentRequests)
+            sent.addAll(senderTargets(request));
+        assertThat(sent).containsExactlyInAnyOrderElementsOf(webhook.values().stream().map(DeliveryTarget::webhookUrl).toList());
+        assertThat(httpClient.asyncRequests).isEmpty();
+    }
+
+    @Test
+    void aFailingWebhookSenderStopsFurtherBatchesAndEveryChannelFallsBackOnce() {
+        int batches = 20;
+        Map<Long, DeliveryTarget> webhook = webhookTargets(EEWService.SENDER_TARGETS_PER_REQUEST * batches);
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(500, "failed").withSenderDelay(20);
+        createService(httpClient, filter -> new DeliveryPartition(webhook, Map.of()))
+                .sendMessage(ChannelFilter.builder().build(), testEntity());
+
+        // Only the first wave reaches the failing sender; nothing waits behind it.
+        assertThat(httpClient.sentRequests).hasSize(EEWService.SENDER_MAX_CONCURRENT_REQUESTS);
+        assertThat(httpClient.asyncRequests.stream().map(r -> r.uri().toString()).toList())
+                .containsExactlyInAnyOrderElementsOf(webhook.values().stream().map(DeliveryTarget::webhookUrl).toList());
+    }
+
+    private static Map<Long, DeliveryTarget> webhookTargets(int count) {
+        Map<Long, DeliveryTarget> webhook = new HashMap<>();
+        for (long id = 0; id < count; id++)
+            webhook.put(id, new DeliveryTarget(id, "ja_jp", "https://discord.com/api/webhooks/" + (1000 + id) + "/tok"));
+        return webhook;
+    }
+
+    private static List<String> senderTargets(HttpRequest request) throws InterruptedException {
+        JsonArray requests = JsonParser.parseString(bodyOf(request)).getAsJsonArray();
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0).getAsJsonObject().get("retry_limit").getAsInt()).isEqualTo(10);
+        List<String> urls = new ArrayList<>();
+        requests.get(0).getAsJsonObject().getAsJsonArray("targets").forEach(t -> urls.add(t.getAsString()));
+        return urls;
     }
 
     /** Targets order is irrelevant to webhook-sender. */
@@ -478,6 +516,10 @@ class EEWServiceWebhookSenderFallbackTest {
          */
         private int[] asyncStatuses = {204};
         private final List<HttpRequest> sentRequests = new ArrayList<>();
+        /** When positive, webhook-sender responses arrive this much later, on another thread. */
+        private long senderDelayMillis;
+        private final java.util.concurrent.atomic.AtomicInteger senderInFlight = new java.util.concurrent.atomic.AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicInteger maxSenderInFlight = new java.util.concurrent.atomic.AtomicInteger();
         private final List<HttpRequest> asyncRequests = new ArrayList<>();
 
         private FakeHttpClient(IOException sendFailure, int[] sendStatuses, String sendBody) {
@@ -496,6 +538,11 @@ class EEWServiceWebhookSenderFallbackTest {
 
         private static FakeHttpClient sendStatuses(int... statuses) {
             return new FakeHttpClient(null, statuses, "");
+        }
+
+        private FakeHttpClient withSenderDelay(long millis) {
+            this.senderDelayMillis = millis;
+            return this;
         }
 
         private FakeHttpClient withAsyncStatuses(int... statuses) {
@@ -566,17 +613,30 @@ class EEWServiceWebhookSenderFallbackTest {
         }
 
         @Override
-        public synchronized <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> responseBodyHandler) {
+        public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> responseBodyHandler) {
             // webhook-sender requests share the send() bookkeeping; everything else is a direct webhook.
             if (request.uri().getHost().equals("webhook-sender.test")) {
+                CompletableFuture<HttpResponse<T>> response;
                 try {
-                    return CompletableFuture.completedFuture(send(request, responseBodyHandler));
+                    response = CompletableFuture.completedFuture(send(request, responseBodyHandler));
                 } catch (IOException e) {
-                    return CompletableFuture.failedFuture(e);
+                    response = CompletableFuture.failedFuture(e);
                 }
+                if (this.senderDelayMillis == 0)
+                    return response;
+                int inFlight = this.senderInFlight.incrementAndGet();
+                this.maxSenderInFlight.accumulateAndGet(inFlight, Math::max);
+                return response.handleAsync((r, e) -> {
+                    this.senderInFlight.decrementAndGet();
+                    if (e != null) throw new CompletionException(e);
+                    return r;
+                }, CompletableFuture.delayedExecutor(this.senderDelayMillis, TimeUnit.MILLISECONDS));
             }
-            int callIndex = this.asyncRequests.size();
-            this.asyncRequests.add(request);
+            int callIndex;
+            synchronized (this) {
+                callIndex = this.asyncRequests.size();
+                this.asyncRequests.add(request);
+            }
             return CompletableFuture.completedFuture(new SimpleResponse<>(request, statusAt(this.asyncStatuses, callIndex), null));
         }
 

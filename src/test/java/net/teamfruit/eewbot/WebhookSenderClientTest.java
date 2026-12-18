@@ -66,4 +66,12 @@ class WebhookSenderClientTest {
                     return output;
                 }).map(output -> output.toString(StandardCharsets.UTF_8)).block(Duration.ofSeconds(1));
     }
+
+    @Test
+    void httpVersionFollowsTheAddressScheme() {
+        assertThat(WebhookSenderClient.httpVersionFor("http://webhook-sender:3000")).isEqualTo(HttpClient.Version.HTTP_1_1);
+        assertThat(WebhookSenderClient.httpVersionFor("HTTPS://sender.example.com")).isEqualTo(HttpClient.Version.HTTP_2);
+        assertThat(WebhookSenderClient.httpVersionFor("")).isEqualTo(HttpClient.Version.HTTP_1_1);
+        assertThat(WebhookSenderClient.httpVersionFor(null)).isEqualTo(HttpClient.Version.HTTP_1_1);
+    }
 }
