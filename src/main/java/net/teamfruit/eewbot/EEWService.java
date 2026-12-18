@@ -414,7 +414,7 @@ public class EEWService {
             WebhookSenderBatch batch = batches.get(b);
             for (int i = 0; i < batch.targetCount(); i++) {
                 long targetId = batch.targetId(i);
-                DeliveryTarget target = partition.webhook().get(targetId);
+                DeliveryTarget target = partition.webhookTarget(targetId);
                 if (target != null)
                     channels.put(targetId, target);
             }

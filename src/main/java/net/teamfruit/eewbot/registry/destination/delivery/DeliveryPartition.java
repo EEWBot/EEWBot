@@ -5,6 +5,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
 /**
@@ -18,6 +19,7 @@ public final class DeliveryPartition {
 
     private final Map<Long, DeliveryTarget> direct;
     private final @Nullable WebhookSenderTargets webhookSenderTargets;
+    private final @Nullable LongFunction<DeliveryTarget> webhookTargetLookup;
     private @Nullable Supplier<Map<Long, DeliveryTarget>> webhookSupplier;
     private volatile @Nullable Map<Long, DeliveryTarget> webhook;
 
@@ -29,18 +31,21 @@ public final class DeliveryPartition {
         this.webhook = Objects.requireNonNull(webhook);
         this.direct = Objects.requireNonNull(direct);
         this.webhookSenderTargets = null;
+        this.webhookTargetLookup = null;
     }
 
     /**
      * @param webhook              builds the webhook targets on first use; must select exactly the targets of
      *                             {@code webhookSenderTargets}
      * @param webhookSenderTargets the same targets pre-serialized for webhook-sender
+     * @param webhookTargetLookup  finds one target of {@code webhookSenderTargets} by ID, without building the map
      */
     DeliveryPartition(Supplier<Map<Long, DeliveryTarget>> webhook, Map<Long, DeliveryTarget> direct,
-                      WebhookSenderTargets webhookSenderTargets) {
+                      WebhookSenderTargets webhookSenderTargets, LongFunction<DeliveryTarget> webhookTargetLookup) {
         this.webhookSupplier = Objects.requireNonNull(webhook);
         this.direct = Objects.requireNonNull(direct);
         this.webhookSenderTargets = Objects.requireNonNull(webhookSenderTargets);
+        this.webhookTargetLookup = Objects.requireNonNull(webhookTargetLookup);
     }
 
     /**
@@ -59,6 +64,17 @@ public final class DeliveryPartition {
             }
         }
         return result;
+    }
+
+    /**
+     * The webhook target with the given ID, for a target ID taken from {@link #webhookSenderTargets()} batches
+     * (or a key of {@link #webhook()}); {@code null} if there is none. Snapshot partitions look it up in the
+     * snapshot directly, so a fallback for a few failed batches does not build {@link #webhook()}.
+     */
+    public @Nullable DeliveryTarget webhookTarget(long targetId) {
+        if (this.webhookTargetLookup != null && this.webhook == null)
+            return this.webhookTargetLookup.apply(targetId);
+        return webhook().get(targetId);
     }
 
     /**

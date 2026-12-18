@@ -339,6 +339,29 @@ class EEWServiceWebhookSenderFallbackTest {
     }
 
     @Test
+    void aFailedBatchFallsBackWithoutBuildingTheWebhookMap() throws Exception {
+        List<DeliverySnapshot.DeliveryChannel> channels = new ArrayList<>();
+        for (int i = 0; i < EEWService.SENDER_TARGETS_PER_REQUEST * 3; i++)
+            channels.add(new DeliverySnapshot.DeliveryChannel(i, i, null, null, true, false, false, false, false,
+                    SeismicIntensity.ONE, "ja_jp", ChannelWebhook.of(1000L + i, "tok")));
+        DeliverySnapshot snapshot = new DeliverySnapshot(1L, channels);
+        List<DeliveryPartition> partitions = new ArrayList<>();
+        // Synchronous: the first batch is accepted, the second fails, the third is then not sent.
+        FakeHttpClient httpClient = FakeHttpClient.sendStatuses(204, 500);
+        createService(httpClient, filter -> {
+            DeliveryPartition partition = spy(snapshot.getPartitionedByWebhook(filter));
+            partitions.add(partition);
+            return partition;
+        }).sendMessage(EEWFilterClassifier.classifyEEW(true, true, SeismicIntensity.THREE), testEntity());
+
+        verify(partitions.getFirst(), never()).webhook();
+        List<String> accepted = senderTargets(httpClient.sentRequests.getFirst());
+        List<String> expectedDirect = channels.stream().map(c -> c.webhook().getUrl()).filter(url -> !accepted.contains(url)).toList();
+        assertThat(httpClient.asyncRequests.stream().map(r -> r.uri().toString()).toList())
+                .containsExactlyInAnyOrderElementsOf(expectedDirect);
+    }
+
+    @Test
     void webhookSenderRequestsAreLimitedToTheConcurrencyBound() throws Exception {
         int batches = 20;
         Map<Long, DeliveryTarget> webhook = webhookTargets(EEWService.SENDER_TARGETS_PER_REQUEST * batches);

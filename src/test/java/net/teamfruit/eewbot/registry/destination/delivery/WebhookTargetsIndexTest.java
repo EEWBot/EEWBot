@@ -14,6 +14,9 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 class WebhookTargetsIndexTest {
 
@@ -147,16 +150,35 @@ class WebhookTargetsIndexTest {
     }
 
     @Test
+    void webhookTargetsAreLookedUpWithoutBuildingTheMap() {
+        DeliverySnapshot snapshot = randomSnapshot(5, 300);
+        ChannelFilter filter = EEWFilterClassifier.classifyEEW(true, true, SeismicIntensity.FIVE_MINUS);
+        DeliveryPartition partition = spy(snapshot.getPartitionedByWebhook(filter));
+
+        List<WebhookSenderBatch> batches = partition.webhookSenderTargets().batches(7);
+        List<DeliveryTarget> lookedUp = new ArrayList<>();
+        for (WebhookSenderBatch batch : batches)
+            for (int i = 0; i < batch.targetCount(); i++)
+                lookedUp.add(partition.webhookTarget(batch.targetId(i)));
+        verify(partition, never()).webhook();
+
+        assertThat(lookedUp).doesNotContainNull()
+                .containsExactlyInAnyOrderElementsOf(snapshot.getPartitionedByWebhook(filter).webhook().values());
+        assertThat(partition.webhookTarget(-1L)).isNull();
+    }
+
+    @Test
     void webhookMapIsBuiltOnlyWhenAskedFor() {
         AtomicInteger builds = new AtomicInteger();
         Map<Long, DeliveryTarget> map = Map.of(1L, new DeliveryTarget(1L, "ja_jp", "https://discord.com/api/webhooks/1/a"));
         DeliveryPartition partition = new DeliveryPartition(() -> {
             builds.incrementAndGet();
             return map;
-        }, Map.of(), WebhookSenderTargets.of(map));
+        }, Map.of(), WebhookSenderTargets.of(map), map::get);
 
         assertThat(partition.webhookCount()).isEqualTo(1);
         assertThat(partition.webhookLanguages()).containsExactly("ja_jp");
+        assertThat(partition.webhookTarget(1L)).isEqualTo(map.get(1L));
         assertThat(builds).hasValue(0);
         assertThat(partition.webhook()).isEqualTo(map);
         assertThat(partition.webhook()).isEqualTo(map);
