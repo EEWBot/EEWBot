@@ -20,7 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * can be sent as a batch without copying.
  * <p>
  * Buckets are built on first use, or ahead of time with {@link #warmUp}. The snapshot is immutable, so they
- * never go stale; a reload builds a new index.
+ * never go stale; a reload builds a new index. Only the buckets stay resident: no separate cache of encoded URLs.
  */
 final class WebhookTargetsIndex {
 
@@ -76,7 +76,6 @@ final class WebhookTargetsIndex {
 
     private final DeliverySnapshot.DeliveryChannel[] webhookChannels;
     private final Map<List<List<Object>>, Selection> selections = new ConcurrentHashMap<>();
-    private final Map<String, byte[]> encodedUrls = new ConcurrentHashMap<>();
 
     /**
      * @param webhookChannels webhook channels sorted by {@link #BY_MIN_INTENSITY}
@@ -92,11 +91,16 @@ final class WebhookTargetsIndex {
 
     /**
      * Build the selections of the given filter sets now, so their first delivery does not pay for it.
+     * <p>
+     * A URL is in the selections of several sets, so each is JSON-encoded once for all of them. The encodings are
+     * dropped afterwards rather than kept for the snapshot's lifetime: every selection's buffer already holds a copy,
+     * and a selection built later on a delivery encodes its URLs again.
      */
     void warmUp(Collection<List<ChannelFilter>> filterSets) {
+        Map<String, byte[]> encodedUrls = new HashMap<>();
         for (List<ChannelFilter> filters : filterSets) {
             if (isServed(filters)) {
-                selectionFor(filters);
+                selectionFor(filters, encodedUrls);
             }
         }
     }
@@ -118,7 +122,7 @@ final class WebhookTargetsIndex {
         if (!isServed(filters)) {
             return null;
         }
-        Selection selection = selectionFor(filters);
+        Selection selection = selectionFor(filters, null);
         if (selection == null) {
             return null;
         }
@@ -150,7 +154,10 @@ final class WebhookTargetsIndex {
         return true;
     }
 
-    private Selection selectionFor(List<ChannelFilter> filters) {
+    /**
+     * @param encodedUrls URL encodings to share with other selections built at the same time, or {@code null}
+     */
+    private Selection selectionFor(List<ChannelFilter> filters, Map<String, byte[]> encodedUrls) {
         List<List<Object>> key = new ArrayList<>(filters.size());
         for (ChannelFilter filter : filters) {
             key.add(filter.selectionKey());
@@ -162,10 +169,10 @@ final class WebhookTargetsIndex {
         if (this.selections.size() >= MAX_SELECTIONS) {
             return null;
         }
-        return this.selections.computeIfAbsent(List.copyOf(key), k -> build(filters));
+        return this.selections.computeIfAbsent(List.copyOf(key), k -> build(filters, encodedUrls));
     }
 
-    private Selection build(List<ChannelFilter> filters) {
+    private Selection build(List<ChannelFilter> filters, Map<String, byte[]> encodedUrls) {
         // One pass in the snapshot's order: every group's and language's list comes out already sorted.
         Map<Integer, Map<String, List<DeliverySnapshot.DeliveryChannel>>> grouped = new HashMap<>();
         for (DeliverySnapshot.DeliveryChannel channel : this.webhookChannels) {
@@ -182,7 +189,7 @@ final class WebhookTargetsIndex {
         Map<Integer, Map<String, Bucket>> groups = new HashMap<>(DeliverySnapshot.capacityFor(grouped.size()));
         grouped.forEach((mask, byLang) -> {
             Map<String, Bucket> buckets = new HashMap<>(DeliverySnapshot.capacityFor(byLang.size()));
-            byLang.forEach((lang, channels) -> buckets.put(lang, buildBucket(channels)));
+            byLang.forEach((lang, channels) -> buckets.put(lang, buildBucket(channels, encodedUrls)));
             groups.put(mask, Collections.unmodifiableMap(buckets));
         });
         return new Selection(Collections.unmodifiableMap(groups));
@@ -191,7 +198,7 @@ final class WebhookTargetsIndex {
     /**
      * @param channels channels in {@link #BY_MIN_INTENSITY} order, as filtered from the snapshot's sorted array
      */
-    private Bucket buildBucket(List<DeliverySnapshot.DeliveryChannel> channels) {
+    private Bucket buildBucket(List<DeliverySnapshot.DeliveryChannel> channels, Map<String, byte[]> encodedUrls) {
         long[] ids = new long[channels.size()];
         List<String> urls = new ArrayList<>(channels.size());
         for (int i = 0; i < channels.size(); i++) {
@@ -210,6 +217,6 @@ final class WebhookTargetsIndex {
             }
             passCounts[t] = lo;
         }
-        return new Bucket(passCounts, WebhookSenderTargets.Slice.encode(urls, ids, this.encodedUrls));
+        return new Bucket(passCounts, WebhookSenderTargets.Slice.encode(urls, ids, encodedUrls));
     }
 }

@@ -306,6 +306,32 @@ class WebhookTargetsIndexTest {
         assertThat(snapshot.preSerializedSelections()).isEqualTo(2);
     }
 
+    /**
+     * URLs encoded during warm-up are shared by its selections but not kept: the index holds only the selections,
+     * and selections built later encode their URLs to the same bytes.
+     */
+    @Test
+    void encodedUrlsAreNotKeptAfterWarmUp() {
+        for (java.lang.reflect.Field field : WebhookTargetsIndex.class.getDeclaredFields()) {
+            if (java.lang.reflect.Modifier.isStatic(field.getModifiers()))
+                continue;
+            assertThat(field.getName()).as("instance fields of the index").isIn("webhookChannels", "selections");
+        }
+
+        List<List<ChannelFilter>> sets = filters().stream().map(List::of).collect(Collectors.toList());
+        sets.add(EEWFilterClassifier.classifyDmdataCancellation(
+                new net.teamfruit.eewbot.entity.dmdata.DmdataEEWUpdate.DeliveryHistory(SeismicIntensity.THREE, SeismicIntensity.FOUR)));
+        DeliverySnapshot warmed = randomSnapshot(5, 300);
+        warmed.warmUpFilterSets(sets);
+        DeliverySnapshot lazy = randomSnapshot(5, 300);
+        for (List<ChannelFilter> set : sets) {
+            List<WebhookSenderBatch> expected = lazy.getPartitionedByWebhookMatchingAny(set).webhookSenderTargets().batches(250);
+            List<WebhookSenderBatch> actual = warmed.getPartitionedByWebhookMatchingAny(set).webhookSenderTargets().batches(250);
+            assertThat(actual.stream().map(WebhookTargetsIndexTest::decode).toList())
+                    .isEqualTo(expected.stream().map(WebhookTargetsIndexTest::decode).toList());
+        }
+    }
+
     @Test
     void unservedFiltersFallBackToTheGenericEncoder() {
         DeliverySnapshot snapshot = randomSnapshot(1, 50);

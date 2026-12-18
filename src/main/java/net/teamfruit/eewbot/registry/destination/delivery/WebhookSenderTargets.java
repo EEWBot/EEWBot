@@ -24,6 +24,9 @@ public final class WebhookSenderTargets {
      */
     record Slice(byte[] json, int[] ends, long[] ids, int count) {
 
+        /**
+         * @param encodedUrls encodings shared with other slices being built, or {@code null} to encode each URL here
+         */
         static Slice encode(List<String> urls, long[] ids, Map<String, byte[]> encodedUrls) {
             int[] ends = new int[urls.size() + 1];
             ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -32,12 +35,15 @@ public final class WebhookSenderTargets {
                     out.write(',');
                 }
                 // Same encoder as the request body, so URLs are escaped exactly as Gson would.
-                byte[] url = encodedUrls.computeIfAbsent(urls.get(i),
-                        u -> Codecs.GSON.toJson(u).getBytes(StandardCharsets.UTF_8));
+                byte[] url = encodedUrls != null ? encodedUrls.computeIfAbsent(urls.get(i), Slice::encodeUrl) : encodeUrl(urls.get(i));
                 out.write(url, 0, url.length);
                 ends[i + 1] = out.size();
             }
             return new Slice(out.toByteArray(), ends, ids, urls.size());
+        }
+
+        private static byte[] encodeUrl(String url) {
+            return Codecs.GSON.toJson(url).getBytes(StandardCharsets.UTF_8);
         }
 
         Slice prefix(int count) {
@@ -82,7 +88,6 @@ public final class WebhookSenderTargets {
         for (DeliveryTarget target : webhookTargets.values()) {
             byLang.computeIfAbsent(target.lang(), k -> new ArrayList<>()).add(target);
         }
-        Map<String, byte[]> encodedUrls = new HashMap<>();
         Map<String, Slice[]> slices = new LinkedHashMap<>();
         byLang.forEach((lang, targets) -> {
             List<String> urls = new ArrayList<>(targets.size());
@@ -91,7 +96,7 @@ public final class WebhookSenderTargets {
                 urls.add(targets.get(i).webhookUrl());
                 ids[i] = targets.get(i).targetId();
             }
-            slices.put(lang, new Slice[]{Slice.encode(urls, ids, encodedUrls)});
+            slices.put(lang, new Slice[]{Slice.encode(urls, ids, null)});
         });
         return new WebhookSenderTargets(slices);
     }
