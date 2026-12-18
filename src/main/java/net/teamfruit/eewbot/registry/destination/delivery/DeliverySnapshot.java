@@ -129,11 +129,13 @@ public final class DeliverySnapshot {
      * memoized per filter (see {@link WebhookTargetsIndex}).
      */
     public DeliveryPartition getPartitionedByWebhook(ChannelFilter filter) {
-        return new DeliveryPartition(
-                select(this.webhookChannels, this.webhookTargets, filter),
-                select(this.directChannels, this.directTargets, filter),
-                this.webhookTargetsIndex.lookup(filter)
-        );
+        Map<Long, DeliveryTarget> direct = select(this.directChannels, this.directTargets, filter);
+        WebhookSenderTargets webhookSenderTargets = this.webhookTargetsIndex.lookup(filter);
+        if (webhookSenderTargets == null) {
+            return new DeliveryPartition(select(this.webhookChannels, this.webhookTargets, filter), direct);
+        }
+        // The webhook map is only needed if delivery falls back from webhook-sender; build it then.
+        return new DeliveryPartition(() -> select(this.webhookChannels, this.webhookTargets, filter), direct, webhookSenderTargets);
     }
 
     private static Map<Long, DeliveryTarget> select(DeliveryChannel[] channels, DeliveryTarget[] targets, ChannelFilter filter) {

@@ -46,9 +46,32 @@ public final class WebhookSenderTargets {
     }
 
     private final Map<String, Slice[]> slicesByLang;
+    private final int totalCount;
 
+    /**
+     * @param slicesByLang non-empty slices only
+     */
     WebhookSenderTargets(Map<String, Slice[]> slicesByLang) {
         this.slicesByLang = slicesByLang;
+        int total = 0;
+        for (Slice[] slices : slicesByLang.values())
+            for (Slice slice : slices)
+                total += slice.count();
+        this.totalCount = total;
+    }
+
+    /**
+     * Number of targets, across languages.
+     */
+    public int totalCount() {
+        return this.totalCount;
+    }
+
+    /**
+     * Languages that have at least one target.
+     */
+    public Set<String> languages() {
+        return Collections.unmodifiableSet(this.slicesByLang.keySet());
     }
 
     /**

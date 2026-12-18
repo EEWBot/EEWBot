@@ -9,6 +9,8 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -70,6 +72,11 @@ class WebhookTargetsIndexTest {
             for (ChannelFilter filter : filters()) {
                 DeliveryPartition partition = snapshot.getPartitionedByWebhook(filter);
                 assertThat(partition.webhookSenderTargets()).isNotNull();
+                // Count and languages come from the pre-serialized targets; they must agree with the map.
+                int count = partition.webhookCount();
+                Set<String> languages = partition.webhookLanguages();
+                assertThat(count).isEqualTo(partition.webhook().size());
+                assertThat(languages).isEqualTo(partition.webhook().values().stream().map(DeliveryTarget::lang).collect(Collectors.toSet()));
                 for (int maxTargets : new int[]{1, 7, 250}) {
                     assertBatchesCover(partition.webhookSenderTargets().batches(maxTargets), partition.webhook(), maxTargets);
                 }
@@ -104,6 +111,23 @@ class WebhookTargetsIndexTest {
             }
         }
         assertThat(seen).containsExactlyInAnyOrderElementsOf(webhook.keySet());
+    }
+
+    @Test
+    void webhookMapIsBuiltOnlyWhenAskedFor() {
+        AtomicInteger builds = new AtomicInteger();
+        Map<Long, DeliveryTarget> map = Map.of(1L, new DeliveryTarget(1L, "ja_jp", "https://discord.com/api/webhooks/1/a"));
+        DeliveryPartition partition = new DeliveryPartition(() -> {
+            builds.incrementAndGet();
+            return map;
+        }, Map.of(), WebhookSenderTargets.of(map));
+
+        assertThat(partition.webhookCount()).isEqualTo(1);
+        assertThat(partition.webhookLanguages()).containsExactly("ja_jp");
+        assertThat(builds).hasValue(0);
+        assertThat(partition.webhook()).isEqualTo(map);
+        assertThat(partition.webhook()).isEqualTo(map);
+        assertThat(builds).hasValue(1);
     }
 
     @Test

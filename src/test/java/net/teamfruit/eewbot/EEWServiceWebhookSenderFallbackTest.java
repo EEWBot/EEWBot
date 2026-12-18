@@ -299,6 +299,25 @@ class EEWServiceWebhookSenderFallbackTest {
     }
 
     @Test
+    void successfulWebhookSenderDeliveryNeverBuildsTheWebhookMap() {
+        List<DeliverySnapshot.DeliveryChannel> channels = new ArrayList<>();
+        for (int i = 0; i < 600; i++)
+            channels.add(new DeliverySnapshot.DeliveryChannel(i, i, null, null, true, false, false, false, false,
+                    SeismicIntensity.ONE, i % 2 == 0 ? "ja_jp" : "en_us", ChannelWebhook.of(1000L + i, "tok")));
+        DeliverySnapshot snapshot = new DeliverySnapshot(1L, channels);
+        List<DeliveryPartition> partitions = new ArrayList<>();
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(204, "");
+        createService(httpClient, filter -> {
+            DeliveryPartition partition = spy(snapshot.getPartitionedByWebhook(filter));
+            partitions.add(partition);
+            return partition;
+        }).sendMessage(EEWFilterClassifier.classifyEEW(true, true, SeismicIntensity.THREE), testEntity());
+
+        assertThat(httpClient.sentRequests).hasSize(4); // 2 languages x 300 targets, in batches of 250
+        verify(partitions.getFirst(), never()).webhook();
+    }
+
+    @Test
     void webhookSenderTargetsAreSentInBatchesAndOnlyAFailedBatchFallsBack() throws Exception {
         int channelCount = EEWService.SENDER_TARGETS_PER_REQUEST * 2 + 10;
         Map<Long, DeliveryTarget> webhook = new HashMap<>();

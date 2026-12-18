@@ -22,7 +22,6 @@ import net.teamfruit.eewbot.registry.destination.delivery.DeliveryTarget;
 import net.teamfruit.eewbot.registry.destination.delivery.WebhookSenderBatch;
 import net.teamfruit.eewbot.registry.destination.delivery.WebhookSenderTargets;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
-import org.jetbrains.annotations.Nullable;
 import org.slf4j.MDC;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -138,7 +137,6 @@ public class EEWService {
 
     public void sendMessage(final DeliveryPartition partition, final Entity entity) {
         Map<Long, DeliveryTarget> directChannels = partition.direct();
-        Map<Long, DeliveryTarget> webhookChannels = partition.webhook();
 
         // Bot messages are built per language on first use: eagerly for direct channels below,
         // and for webhook channels only if a webhook falls back to the bot.
@@ -153,29 +151,24 @@ public class EEWService {
             sendMessageD4J(directChannels, messages);
         }
 
-        if (!webhookChannels.isEmpty()) {
-            List<List<DiscordWebhookRequest>> webhookChunks = createWebhookChunks(entity, languagesOf(webhookChannels));
+        // On the webhook-sender path the webhook map is built only if a batch falls back.
+        int webhookCount = partition.webhookCount();
+        if (webhookCount > 0) {
+            List<List<DiscordWebhookRequest>> webhookChunks = createWebhookChunks(entity, partition.webhookLanguages());
 
             WebhookFallback botFallback = (id, target, fromChunkIndex) ->
                     sendMessagesInOrder(id, remainingMessages(messages.apply(target.lang()), fromChunkIndex))
                             .onErrorResume(error -> Mono.empty()).subscribe();
 
             if (!this.webhookSenderClient.isConfigured()) {
-                Log.logger.info("Sending webhook message to {} channels", webhookChannels.size());
-                sendWebhook(webhookChunks, 0, webhookChannels, botFallback);
+                Log.logger.info("Sending webhook message to {} channels", webhookCount);
+                sendWebhook(webhookChunks, 0, partition.webhook(), botFallback);
             } else {
-                Log.logger.info("Sending webhook message to {} channels via webhook sender", webhookChannels.size());
-                sendWebhookSender(webhookChunks, webhookChannels, partition.webhookSenderTargets(), (channels, fromChunkIndex) ->
+                Log.logger.info("Sending webhook message to {} channels via webhook sender", webhookCount);
+                sendWebhookSender(webhookChunks, partition, (channels, fromChunkIndex) ->
                         sendWebhook(webhookChunks, fromChunkIndex, channels, botFallback));
             }
         }
-    }
-
-    private static Set<String> languagesOf(Map<Long, DeliveryTarget> channels) {
-        Set<String> langs = new HashSet<>();
-        for (DeliveryTarget target : channels.values())
-            langs.add(target.lang());
-        return langs;
     }
 
     /**
@@ -354,8 +347,7 @@ public class EEWService {
      * request with every target. Each batch sends its pages in order and, if one fails, falls back for its own channels
      * only, from that page on.
      */
-    private void sendWebhookSender(List<List<DiscordWebhookRequest>> webhookChunks, Map<Long, DeliveryTarget> webhookChannels,
-                                   @Nullable WebhookSenderTargets preSerializedTargets, SenderFallback onError) {
+    private void sendWebhookSender(List<List<DiscordWebhookRequest>> webhookChunks, DeliveryPartition partition, SenderFallback onError) {
         List<Map<String, byte[]>> webhookJsonByChunkAndLang = new ArrayList<>(webhookChunks.size());
         List<WebhookSenderBatch> batches;
         try {
@@ -365,11 +357,12 @@ public class EEWService {
                     jsonByLang.put(request.getLang(), Codecs.GSON.toJson(request.getWebhook()).getBytes(StandardCharsets.UTF_8));
                 webhookJsonByChunkAndLang.add(jsonByLang);
             }
-            WebhookSenderTargets targets = preSerializedTargets != null ? preSerializedTargets : WebhookSenderTargets.of(webhookChannels);
+            WebhookSenderTargets targets = partition.webhookSenderTargets() != null
+                    ? partition.webhookSenderTargets() : WebhookSenderTargets.of(partition.webhook());
             batches = targets.batches(SENDER_TARGETS_PER_REQUEST);
         } catch (Exception e) {
             Log.logger.error("Failed to prepare messages for webhook sender", e);
-            onError.onFailed(webhookChannels, 0);
+            onError.onFailed(partition.webhook(), 0);
             return;
         }
 
@@ -404,7 +397,7 @@ public class EEWService {
             failedBatches++;
             Map<Long, DeliveryTarget> channels = failedFrom.computeIfAbsent(fromChunk, k -> new HashMap<>());
             for (long targetId : batches.get(b).targetIds()) {
-                DeliveryTarget target = webhookChannels.get(targetId);
+                DeliveryTarget target = partition.webhook().get(targetId);
                 if (target != null)
                     channels.put(targetId, target);
             }
