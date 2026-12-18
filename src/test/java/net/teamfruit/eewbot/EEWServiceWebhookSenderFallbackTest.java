@@ -369,6 +369,45 @@ class EEWServiceWebhookSenderFallbackTest {
                 .containsExactlyInAnyOrderElementsOf(webhook.values().stream().map(DeliveryTarget::webhookUrl).toList());
     }
 
+    @Test
+    void anInterruptSettlesRequestsInFlightBeforeFallingBackAndSendsNothingTwice() throws Exception {
+        int batches = 10;
+        Map<Long, DeliveryTarget> webhook = webhookTargets(EEWService.SENDER_TARGETS_PER_REQUEST * batches);
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(204, "").withSenderDelay(300);
+        EEWService service = createService(httpClient, filter -> new DeliveryPartition(webhook, Map.of()));
+
+        AtomicReference<Boolean> interruptedAfterwards = new AtomicReference<>();
+        Thread delivery = new Thread(() -> {
+            service.sendMessage(ChannelFilter.builder().build(), twoPageEntity());
+            interruptedAfterwards.set(Thread.currentThread().isInterrupted());
+        });
+        delivery.start();
+        long deadline = System.currentTimeMillis() + 5000;
+        while (httpClient.senderInFlight.get() < EEWService.SENDER_MAX_CONCURRENT_REQUESTS && System.currentTimeMillis() < deadline)
+            Thread.sleep(5);
+        delivery.interrupt();
+        delivery.join(10_000);
+        assertThat(delivery.isAlive()).isFalse();
+        assertThat(interruptedAfterwards.get()).isTrue();
+
+        // The 6 first pages in flight were accepted; nothing else reached the sender.
+        assertThat(httpClient.sentRequests).hasSize(EEWService.SENDER_MAX_CONCURRENT_REQUESTS);
+        java.util.Set<String> accepted = new java.util.HashSet<>();
+        for (HttpRequest request : httpClient.sentRequests) {
+            assertThat(bodyOf(request)).contains(PAGE_1);
+            accepted.addAll(senderTargets(request));
+        }
+
+        // Accepted channels get page 2 directly; the never-sent ones get both pages; nobody gets a page twice.
+        Map<String, List<String>> directPages = new HashMap<>();
+        for (HttpRequest request : httpClient.asyncRequests)
+            directPages.computeIfAbsent(request.uri().toString(), k -> new ArrayList<>())
+                    .add(bodyOf(request).contains(PAGE_1) ? PAGE_1 : PAGE_2);
+        assertThat(directPages).hasSize(webhook.size());
+        directPages.forEach((url, pages) -> assertThat(pages).as(url)
+                .containsExactlyElementsOf(accepted.contains(url) ? List.of(PAGE_2) : List.of(PAGE_1, PAGE_2)));
+    }
+
     private static Map<Long, DeliveryTarget> webhookTargets(int count) {
         Map<Long, DeliveryTarget> webhook = new HashMap<>();
         for (long id = 0; id < count; id++)

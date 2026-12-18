@@ -380,26 +380,31 @@ public class EEWService {
         for (int i = 0; i < lanes; i++)
             laneFutures.add(runSenderLane(run));
 
+        CompletableFuture<Void> allLanes = CompletableFuture.allOf(laneFutures.toArray(new CompletableFuture[0]));
         boolean interrupted = false;
         try {
-            CompletableFuture.allOf(laneFutures.toArray(new CompletableFuture[0])).get();
+            allLanes.get();
         } catch (InterruptedException e) {
-            Log.logger.error("Interrupted while sending messages to webhook sender", e);
+            Log.logger.error("Interrupted while sending messages to webhook sender; settling requests in flight", e);
             interrupted = true;
+            // Send nothing more, then wait (uninterruptibly, bounded by the request timeout) for the requests in
+            // flight: only then is it known which batches the sender accepted, so none is sent twice.
+            run.stopped.set(true);
+            allLanes.join();
         } catch (ExecutionException e) {
             Log.logger.error("Failed to send message to webhook sender", e);
         }
 
-        // Failed batches fall back from the chunk they failed at; batches never sent (after a failure stopped
-        // dispatching) or still in flight (after an interrupt) from the chunk they had reached.
+        // Every lane has ended, so every batch either has an outcome or was never taken by a lane.
+        // Failed batches fall back from the chunk they failed (or stopped) at; batches never taken from the first.
         Map<Integer, Map<Long, DeliveryTarget>> failedFrom = new TreeMap<>();
         int failedBatches = 0;
         int unsentBatches = 0;
         for (int b = 0; b < batches.size(); b++) {
             int fromChunk;
             synchronized (run) {
-                fromChunk = run.outcome[b] != SenderRun.PENDING ? run.outcome[b] : run.currentChunk[b];
-                if (run.outcome[b] == SenderRun.PENDING && !run.started[b])
+                fromChunk = run.outcome[b] != SenderRun.PENDING ? run.outcome[b] : 0;
+                if (!run.requested[b])
                     unsentBatches++;
             }
             if (fromChunk < 0)
@@ -418,7 +423,7 @@ public class EEWService {
         if (failedBatches == 0) {
             Log.logger.info("Sent message to webhook sender in {} request(s) of {} batch(es)", run.requests.get(), batches.size());
         } else {
-            Log.logger.warn("Webhook sender failed for {} of {} batch(es) ({} not sent after the first failure); falling back to direct webhooks",
+            Log.logger.warn("Webhook sender failed for {} of {} batch(es) ({} never sent after a failure or interrupt); falling back to direct webhooks",
                     failedBatches, batches.size(), unsentBatches);
             failedFrom.forEach((fromChunk, channels) -> onError.onFailed(channels, fromChunk));
         }
@@ -442,9 +447,12 @@ public class EEWService {
          * they fall back right away instead of each waiting out its own timeout behind the concurrency limit.
          */
         final AtomicBoolean failed = new AtomicBoolean();
-        final boolean[] started;
-        /** Chunk each batch is sending (0 until it starts). */
-        final int[] currentChunk;
+        /**
+         * Set on interrupt: no further batch or page is sent, so the requests in flight decide every outcome.
+         */
+        final AtomicBoolean stopped = new AtomicBoolean();
+        /** Whether a request of each batch reached the sender's transport. */
+        final boolean[] requested;
         /** Chunk each batch failed at, -1 when it succeeded, {@link #PENDING} until it ends. */
         final int[] outcome;
 
@@ -452,8 +460,7 @@ public class EEWService {
             this.batches = batches;
             this.webhookJsonByChunkAndLang = webhookJsonByChunkAndLang;
             this.mdcCtx = mdcCtx;
-            this.started = new boolean[batches.size()];
-            this.currentChunk = new int[batches.size()];
+            this.requested = new boolean[batches.size()];
             this.outcome = new int[batches.size()];
             Arrays.fill(this.outcome, PENDING);
         }
@@ -464,14 +471,11 @@ public class EEWService {
      * so at most {@link #SENDER_MAX_CONCURRENT_REQUESTS} requests are in flight over warm connections.
      */
     private CompletableFuture<Void> runSenderLane(SenderRun run) {
-        if (run.failed.get())
+        if (run.failed.get() || run.stopped.get())
             return CompletableFuture.completedFuture(null);
         int batchIndex = run.nextBatch.getAndIncrement();
         if (batchIndex >= run.batches.size())
             return CompletableFuture.completedFuture(null);
-        synchronized (run) {
-            run.started[batchIndex] = true;
-        }
         return sendSenderBatch(run, batchIndex, 0).thenCompose(failedAt -> {
             synchronized (run) {
                 run.outcome[batchIndex] = failedAt;
@@ -485,7 +489,8 @@ public class EEWService {
     /**
      * Send the batch's pages from {@code fromChunk} on, one after another.
      *
-     * @return a future of the chunk index the batch failed at, or -1 when every page was accepted; never exceptional
+     * @return a future of the chunk index the batch failed at (or was stopped at, after an interrupt), or -1 when
+     * every page was accepted; never exceptional
      */
     private CompletableFuture<Integer> sendSenderBatch(SenderRun run, int batchIndex, int fromChunk) {
         WebhookSenderBatch batch = run.batches.get(batchIndex);
@@ -497,8 +502,11 @@ public class EEWService {
             return CompletableFuture.completedFuture(-1);
 
         final int chunkIndex = chunk;
+        // After an interrupt, a page not yet sent is left for the fallback, from this chunk on.
+        if (run.stopped.get())
+            return CompletableFuture.completedFuture(chunkIndex);
         synchronized (run) {
-            run.currentChunk[batchIndex] = chunkIndex;
+            run.requested[batchIndex] = true;
         }
         CompletableFuture<HttpResponse<String>> response;
         try {
