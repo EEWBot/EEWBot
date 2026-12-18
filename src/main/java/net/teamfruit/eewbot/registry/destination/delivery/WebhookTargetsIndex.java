@@ -75,7 +75,7 @@ final class WebhookTargetsIndex {
     }
 
     private final DeliverySnapshot.DeliveryChannel[] webhookChannels;
-    private final Map<List<List<Object>>, Selection> selections = new ConcurrentHashMap<>();
+    private final Map<List<ChannelFilter.SelectionKey>, Selection> selections = new ConcurrentHashMap<>();
 
     /**
      * @param webhookChannels webhook channels sorted by {@link #BY_MIN_INTENSITY}
@@ -158,10 +158,11 @@ final class WebhookTargetsIndex {
      * @param encodedUrls URL encodings to share with other selections built at the same time, or {@code null}
      */
     private Selection selectionFor(List<ChannelFilter> filters, Map<String, byte[]> encodedUrls) {
-        List<List<Object>> key = new ArrayList<>(filters.size());
-        for (ChannelFilter filter : filters) {
-            key.add(filter.selectionKey());
-        }
+        List<ChannelFilter.SelectionKey> key = switch (filters.size()) {
+            case 1 -> List.of(filters.get(0).selectionKey());
+            case 2 -> List.of(filters.get(0).selectionKey(), filters.get(1).selectionKey());
+            default -> filters.stream().map(ChannelFilter::selectionKey).toList();
+        };
         Selection selection = this.selections.get(key);
         if (selection != null) {
             return selection;
@@ -169,7 +170,7 @@ final class WebhookTargetsIndex {
         if (this.selections.size() >= MAX_SELECTIONS) {
             return null;
         }
-        return this.selections.computeIfAbsent(List.copyOf(key), k -> build(filters, encodedUrls));
+        return this.selections.computeIfAbsent(key, k -> build(filters, encodedUrls));
     }
 
     private Selection build(List<ChannelFilter> filters, Map<String, byte[]> encodedUrls) {

@@ -251,7 +251,7 @@ class EEWFilterClassifierTest {
      */
     @Test
     void deliveryFilterSetsCoverEverySetTheClassifiersProduce() throws Exception {
-        java.util.Set<List<List<Object>>> warmed = new java.util.HashSet<>();
+        java.util.Set<List<ChannelFilter.SelectionKey>> warmed = new java.util.HashSet<>();
         EEWFilterClassifier.deliveryFilterSets().forEach(set -> warmed.add(keyOf(set)));
 
         java.util.Set<String> explicitlyCovered = java.util.Set.of("classifyDmdataCancellation", "classifyQuakeInfoCancellation");
@@ -287,7 +287,7 @@ class EEWFilterClassifierTest {
         }
     }
 
-    private static List<List<Object>> keyOf(List<ChannelFilter> filters) {
+    private static List<ChannelFilter.SelectionKey> keyOf(List<ChannelFilter> filters) {
         return filters.stream().map(ChannelFilter::selectionKey).toList();
     }
 

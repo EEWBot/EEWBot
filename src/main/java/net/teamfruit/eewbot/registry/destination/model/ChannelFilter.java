@@ -4,8 +4,6 @@ import net.teamfruit.eewbot.entity.SeismicIntensity;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliverySnapshot;
 
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
 import java.util.Objects;
 
 /**
@@ -38,6 +36,10 @@ public final class ChannelFilter {
     private final boolean intensityPresent;
     private final long webhookId;
     private final boolean webhookIdPresent;
+    /**
+     * Derived from the fields above when the filter is built; the filter is immutable, so it never goes stale.
+     */
+    private final SelectionKey selectionKey;
 
     private ChannelFilter(Builder builder) {
         this.hasGuild = builder.hasGuild;
@@ -64,6 +66,18 @@ public final class ChannelFilter {
         this.intensityPresent = builder.intensityPresent;
         this.webhookId = builder.webhookId;
         this.webhookIdPresent = builder.webhookIdPresent;
+        this.selectionKey = new SelectionKey(new Object[]{
+                this.hasGuildPresent, this.hasGuild,
+                this.guildIdPresent, this.guildId,
+                this.channelIdPresent, this.channelId,
+                this.threadIdPresent, this.threadId,
+                this.isThreadPresent, this.isThread,
+                this.eewAlertPresent, this.eewAlert,
+                this.eewPredictionPresent, this.eewPrediction,
+                this.eewDecimationPresent, this.eewDecimation,
+                this.quakeInfoPresent, this.quakeInfo,
+                this.tsunamiPresent, this.tsunami,
+                this.webhookIdPresent, this.webhookId});
     }
 
     public boolean isHasGuildPresent() {
@@ -248,21 +262,42 @@ public final class ChannelFilter {
     /**
      * Every criterion but the intensity threshold, as a value with equals/hashCode: two filters with equal keys
      * pass exactly the same channels in {@link #testIgnoringIntensity(DeliverySnapshot.DeliveryChannel)}.
-     * A new criterion must be added here too (ChannelFilterTest checks that every field is).
+     * A new criterion must be added to it in the constructor too (ChannelFilterTest checks that every field is).
+     * <p>
+     * Computed once when the filter is built, with its hash code, so looking up a delivery's memoized selection
+     * allocates nothing and hashes a few ints.
      */
-    public List<Object> selectionKey() {
-        return Collections.unmodifiableList(Arrays.asList(
-                this.hasGuildPresent, this.hasGuild,
-                this.guildIdPresent, this.guildId,
-                this.channelIdPresent, this.channelId,
-                this.threadIdPresent, this.threadId,
-                this.isThreadPresent, this.isThread,
-                this.eewAlertPresent, this.eewAlert,
-                this.eewPredictionPresent, this.eewPrediction,
-                this.eewDecimationPresent, this.eewDecimation,
-                this.quakeInfoPresent, this.quakeInfo,
-                this.tsunamiPresent, this.tsunami,
-                this.webhookIdPresent, this.webhookId));
+    public SelectionKey selectionKey() {
+        return this.selectionKey;
+    }
+
+    /**
+     * The value of {@link #selectionKey()}: the criteria in a fixed order, compared element by element, with the
+     * hash code computed once.
+     */
+    public static final class SelectionKey {
+        private final Object[] values;
+        private final int hash;
+
+        private SelectionKey(Object[] values) {
+            this.values = values;
+            this.hash = Arrays.hashCode(values);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || o instanceof SelectionKey other && this.hash == other.hash && Arrays.equals(this.values, other.values);
+        }
+
+        @Override
+        public int hashCode() {
+            return this.hash;
+        }
+
+        @Override
+        public String toString() {
+            return Arrays.toString(this.values);
+        }
     }
 
     public static ChannelFilter.Builder builder() {

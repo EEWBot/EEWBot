@@ -28,7 +28,7 @@ public class SnapshotDeliveryRegistry implements DestinationDeliveryRegistry {
      * Filter sets delivery has used, one per list of selection keys: a reloaded snapshot pre-serializes their targets before it
      * goes live, so nothing has to list the kinds of information being delivered.
      */
-    private final Map<List<List<Object>>, List<ChannelFilter>> deliveredFilterSets = new ConcurrentHashMap<>();
+    private final Map<List<ChannelFilter.SelectionKey>, List<ChannelFilter>> deliveredFilterSets = new ConcurrentHashMap<>();
 
     public SnapshotDeliveryRegistry(
             DestinationConfigSource configSource,
@@ -73,7 +73,7 @@ public class SnapshotDeliveryRegistry implements DestinationDeliveryRegistry {
         if (filters.isEmpty() || filters.size() > WebhookTargetsIndex.MAX_FILTERS_PER_SET
                 || filters.stream().anyMatch(java.util.Objects::isNull) || this.deliveredFilterSets.size() >= WebhookTargetsIndex.MAX_SELECTIONS)
             return;
-        List<List<Object>> key = filters.stream().map(ChannelFilter::selectionKey).toList();
+        List<ChannelFilter.SelectionKey> key = filters.stream().map(ChannelFilter::selectionKey).toList();
         this.deliveredFilterSets.putIfAbsent(key, List.copyOf(filters));
     }
 

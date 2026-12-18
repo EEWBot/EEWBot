@@ -592,7 +592,7 @@ class ChannelFilterTest {
         @Test
         @DisplayName("every criterion but the intensity threshold is part of the key")
         void everyCriterionButIntensityIsPartOfTheKey() throws Exception {
-            List<Object> defaultKey = ChannelFilter.builder().build().selectionKey();
+            ChannelFilter.SelectionKey defaultKey = ChannelFilter.builder().build().selectionKey();
             for (Field field : ChannelFilter.Builder.class.getDeclaredFields()) {
                 if (Modifier.isStatic(field.getModifiers()) || field.getName().startsWith("intensity"))
                     continue;
@@ -600,6 +600,16 @@ class ChannelFilterTest {
                 setToNonDefault(builder, field);
                 assertThat(builder.build().selectionKey()).as(field.getName()).isNotEqualTo(defaultKey);
             }
+        }
+
+        @Test
+        @DisplayName("the key is computed once when the filter is built")
+        void keyIsComputedOnce() {
+            ChannelFilter filter = ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.THREE).build();
+            assertThat(filter.selectionKey()).isSameAs(filter.selectionKey());
+            ChannelFilter equal = ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.FIVE_PLUS).build();
+            assertThat(equal.selectionKey()).isNotSameAs(filter.selectionKey())
+                    .isEqualTo(filter.selectionKey()).hasSameHashCodeAs(filter.selectionKey());
         }
 
         @Test
@@ -645,7 +655,7 @@ class ChannelFilterTest {
         void builderReuseDoesNotChangeABuiltFilter() {
             ChannelFilter.Builder builder = ChannelFilter.builder().eewAlert(true);
             ChannelFilter built = builder.build();
-            List<Object> key = built.selectionKey();
+            ChannelFilter.SelectionKey key = built.selectionKey();
 
             ChannelFilter changed = builder.eewAlert(false).tsunami(true).intensity(SeismicIntensity.SEVEN).build();
 
@@ -673,7 +683,9 @@ class ChannelFilterTest {
                 filterField.setAccessible(true);
                 assertThat(filterField.get(builder.build())).as(builderField.getName()).isEqualTo(builderField.get(builder));
             }
-            long filterFields = Arrays.stream(ChannelFilter.class.getDeclaredFields()).filter(f -> !Modifier.isStatic(f.getModifiers())).count();
+            // selectionKey is derived from the copied fields, not copied from the builder.
+            long filterFields = Arrays.stream(ChannelFilter.class.getDeclaredFields())
+                    .filter(f -> !Modifier.isStatic(f.getModifiers()) && !f.getName().equals("selectionKey")).count();
             long builderFields = Arrays.stream(ChannelFilter.Builder.class.getDeclaredFields()).filter(f -> !Modifier.isStatic(f.getModifiers())).count();
             assertThat(builderFields).isEqualTo(filterFields);
         }
