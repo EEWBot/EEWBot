@@ -13,8 +13,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@link ChannelFilter#testIgnoringIntensity} alone, so a new kind of information needs no change here.
  * For each {@link ChannelFilter#selectionKey()} the selected channels are bucketed by language and sorted
  * by minimum intensity, so the channels that also pass the filter's intensity threshold are always a prefix
- * of each bucket. Each bucket keeps one UTF-8 buffer of its JSON-encoded webhook URLs plus the end offset of
- * every entry, so a lookup is a binary search and any run of entries can be sent as a batch without copying.
+ * of each bucket, whose length per threshold is kept in a small table. Each bucket keeps one UTF-8 buffer of its
+ * JSON-encoded webhook URLs plus the end offset of every entry, so a lookup is a table read and any run of entries
+ * can be sent as a batch without copying.
  * <p>
  * Buckets are built on first use, or ahead of time with {@link #warmUp}. The snapshot is immutable, so they
  * never go stale; a reload builds a new index.
@@ -35,23 +36,25 @@ final class WebhookTargetsIndex {
             Comparator.nullsLast(Comparator.comparingInt(SeismicIntensity::getCode)));
 
     /**
-     * @param minIntensities minimum intensity of every channel, in {@link #BY_MIN_INTENSITY} order
-     * @param all            every channel of the bucket, in the same order
+     * One filter per intensity threshold, used only for {@link ChannelFilter#testIntensity}: what passes a threshold
+     * stays decided by ChannelFilter alone.
      */
-    private record Bucket(SeismicIntensity[] minIntensities, WebhookSenderTargets.Slice all) {
+    private static final ChannelFilter[] THRESHOLDS = Arrays.stream(SeismicIntensity.values())
+            .map(intensity -> ChannelFilter.builder().intensity(intensity).build())
+            .toArray(ChannelFilter[]::new);
+
+    /**
+     * @param passCounts passCounts[intensity.ordinal()] is the number of leading channels that pass that intensity
+     *                   threshold; with no threshold every channel passes, those without a minimum intensity included
+     * @param all        every channel of the bucket, in {@link #BY_MIN_INTENSITY} order
+     */
+    private record Bucket(int[] passCounts, WebhookSenderTargets.Slice all) {
 
         /**
-         * Number of channels that pass the filter's intensity threshold.
+         * Number of channels that pass the filter's intensity threshold: a table lookup.
          */
         int prefixCount(ChannelFilter filter) {
-            // testIntensity is monotonic in the minimum intensity, so the passing channels are a prefix.
-            int lo = 0, hi = this.minIntensities.length;
-            while (lo < hi) {
-                int mid = (lo + hi) >>> 1;
-                if (filter.testIntensity(this.minIntensities[mid])) lo = mid + 1;
-                else hi = mid;
-            }
-            return lo;
+            return filter.isIntensityPresent() ? this.passCounts[filter.getIntensity().ordinal()] : this.all.count();
         }
     }
 
@@ -137,15 +140,24 @@ final class WebhookTargetsIndex {
      * @param channels channels in {@link #BY_MIN_INTENSITY} order, as filtered from the snapshot's sorted array
      */
     private Bucket buildBucket(List<DeliverySnapshot.DeliveryChannel> channels) {
-        SeismicIntensity[] minIntensities = new SeismicIntensity[channels.size()];
         long[] ids = new long[channels.size()];
         List<String> urls = new ArrayList<>(channels.size());
         for (int i = 0; i < channels.size(); i++) {
             DeliverySnapshot.DeliveryChannel channel = channels.get(i);
-            minIntensities[i] = channel.minIntensity();
             ids[i] = channel.targetId();
             urls.add(channel.webhook().getUrl());
         }
-        return new Bucket(minIntensities, WebhookSenderTargets.Slice.encode(urls, ids, this.encodedUrls));
+        // testIntensity is monotonic in this order, so each threshold's passing channels are a prefix.
+        int[] passCounts = new int[THRESHOLDS.length];
+        for (int t = 0; t < THRESHOLDS.length; t++) {
+            int lo = 0, hi = channels.size();
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (THRESHOLDS[t].testIntensity(channels.get(mid).minIntensity())) lo = mid + 1;
+                else hi = mid;
+            }
+            passCounts[t] = lo;
+        }
+        return new Bucket(passCounts, WebhookSenderTargets.Slice.encode(urls, ids, this.encodedUrls));
     }
 }
