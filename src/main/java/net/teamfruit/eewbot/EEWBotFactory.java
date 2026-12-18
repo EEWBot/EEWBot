@@ -80,6 +80,8 @@ public class EEWBotFactory {
         List<Disposable> subscriptions = new ArrayList<>();
         try {
             HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+            // webhook-sender gets its own HTTP/1.1 connection pool (no h2c upgrade over plain http://).
+            WebhookSenderClient webhookSenderClient = new WebhookSenderClient(config.getWebhookSender());
 
             // 5. Initialize I18n and renderer
             I18n i18n = new I18n(config.getBase().getDefaultLanguage());
@@ -143,7 +145,7 @@ public class EEWBotFactory {
             EEWService service = new EEWService(
                     gateway, deliveryRegistry, destinationCleanup,
                     avatarUrl, i18n, embedContext,
-                    scheduledExecutor, httpClient, config
+                    scheduledExecutor, httpClient, webhookSenderClient
             );
             externalWebhookService = new ExternalWebhookService(config, httpClient);
             gatewayManager = new GatewayManager(
@@ -154,7 +156,7 @@ public class EEWBotFactory {
             // 10. Local Interactions: one removable module, including command registration.
             GatewayDiscordClient connectedGateway = gateway;
             startLocalInteractions(management, () -> new SlashCommandHandler(new SlashCommandContext(
-                    management.adminRegistry(), i18n, config, connectedGateway, httpClient,
+                    management.adminRegistry(), i18n, config, connectedGateway, httpClient, webhookSenderClient,
                     userName, avatarUrl, rendererQueryFactory,
                     quakeInfoStore, applicationId, shutdownFlag, intensityEmojis
             )), subscriptions);

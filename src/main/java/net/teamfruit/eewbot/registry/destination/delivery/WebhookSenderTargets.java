@@ -1,18 +1,48 @@
 package net.teamfruit.eewbot.registry.destination.delivery;
 
+import net.teamfruit.eewbot.Codecs;
+
 import java.io.ByteArrayOutputStream;
-import java.util.Map;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
 
 /**
- * webhook-sender の {@code targets} 配列の中身（JSON 文字列をカンマ区切りしたもの、角括弧なし）を
- * 言語ごとに UTF-8 で事前シリアライズ済みにしたもの。
+ * webhook-sender の {@code targets} を言語ごとに UTF-8 の JSON 文字列として事前シリアライズしたもの。
  * <p>
- * {@link DeliverySnapshot} 構築時に作られたバイト列のスライスを参照するだけなので、
+ * {@link DeliverySnapshot} 由来のものはスナップショット構築時のバッファを参照するだけなので、
  * 配信時には URL のエスケープも文字列の再構築も発生しない。
  */
 public final class WebhookSenderTargets {
 
-    record Slice(byte[] json, int end) {
+    /**
+     * The first {@code count} entries of an encoded buffer.
+     *
+     * @param json  JSON strings joined with commas
+     * @param ends  ends[k] is the byte length of the first k entries (with their separators)
+     * @param ids   target ID of every entry
+     * @param count number of entries this slice covers
+     */
+    record Slice(byte[] json, int[] ends, long[] ids, int count) {
+
+        static Slice encode(List<String> urls, long[] ids, Map<String, byte[]> encodedUrls) {
+            int[] ends = new int[urls.size() + 1];
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            for (int i = 0; i < urls.size(); i++) {
+                if (i > 0) {
+                    out.write(',');
+                }
+                // Same encoder as the request body, so URLs are escaped exactly as Gson would.
+                byte[] url = encodedUrls.computeIfAbsent(urls.get(i),
+                        u -> Codecs.GSON.toJson(u).getBytes(StandardCharsets.UTF_8));
+                out.write(url, 0, url.length);
+                ends[i + 1] = out.size();
+            }
+            return new Slice(out.toByteArray(), ends, ids, urls.size());
+        }
+
+        Slice prefix(int count) {
+            return new Slice(this.json, this.ends, this.ids, count);
+        }
     }
 
     private final Map<String, Slice[]> slicesByLang;
@@ -22,27 +52,47 @@ public final class WebhookSenderTargets {
     }
 
     /**
-     * Whether no target exists for the given language.
+     * Encode the given webhook targets, for partitions the snapshot did not pre-serialize.
      */
-    public boolean isEmpty(String lang) {
-        return this.slicesByLang.get(lang) == null;
+    public static WebhookSenderTargets of(Map<Long, DeliveryTarget> webhookTargets) {
+        Map<String, List<DeliveryTarget>> byLang = new LinkedHashMap<>();
+        for (DeliveryTarget target : webhookTargets.values()) {
+            byLang.computeIfAbsent(target.lang(), k -> new ArrayList<>()).add(target);
+        }
+        Map<String, byte[]> encodedUrls = new HashMap<>();
+        Map<String, Slice[]> slices = new LinkedHashMap<>();
+        byLang.forEach((lang, targets) -> {
+            List<String> urls = new ArrayList<>(targets.size());
+            long[] ids = new long[targets.size()];
+            for (int i = 0; i < targets.size(); i++) {
+                urls.add(targets.get(i).webhookUrl());
+                ids[i] = targets.get(i).targetId();
+            }
+            slices.put(lang, new Slice[]{Slice.encode(urls, ids, encodedUrls)});
+        });
+        return new WebhookSenderTargets(slices);
     }
 
     /**
-     * Write the comma separated JSON strings of the given language's targets, without brackets.
+     * Split the targets into per-language batches of at most {@code maxTargets} targets each.
+     * Batches reference the encoded buffers; nothing is copied but the target IDs.
      */
-    public void writeTo(String lang, ByteArrayOutputStream out) {
-        Slice[] slices = this.slicesByLang.get(lang);
-        if (slices == null) {
-            return;
+    public List<WebhookSenderBatch> batches(int maxTargets) {
+        if (maxTargets <= 0) {
+            throw new IllegalArgumentException("maxTargets must be positive: " + maxTargets);
         }
-        boolean first = true;
-        for (Slice slice : slices) {
-            if (!first) {
-                out.write(',');
+        List<WebhookSenderBatch> batches = new ArrayList<>();
+        this.slicesByLang.forEach((lang, slices) -> {
+            for (Slice slice : slices) {
+                for (int from = 0; from < slice.count(); from += maxTargets) {
+                    int to = Math.min(slice.count(), from + maxTargets);
+                    // Entry k starts right after the comma that follows entry k-1.
+                    int offset = from == 0 ? 0 : slice.ends()[from] + 1;
+                    batches.add(new WebhookSenderBatch(lang, slice.json(), offset, slice.ends()[to] - offset,
+                            Arrays.copyOfRange(slice.ids(), from, to)));
+                }
             }
-            out.write(slice.json(), 0, slice.end());
-            first = false;
-        }
+        });
+        return batches;
     }
 }

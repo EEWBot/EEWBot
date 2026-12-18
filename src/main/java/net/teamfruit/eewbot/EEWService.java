@@ -19,6 +19,7 @@ import net.teamfruit.eewbot.registry.destination.DestinationCleanup;
 import net.teamfruit.eewbot.registry.destination.DestinationDeliveryRegistry;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliveryPartition;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliveryTarget;
+import net.teamfruit.eewbot.registry.destination.delivery.WebhookSenderBatch;
 import net.teamfruit.eewbot.registry.destination.delivery.WebhookSenderTargets;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 import org.jetbrains.annotations.Nullable;
@@ -28,7 +29,6 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -38,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 public class EEWService {
@@ -53,6 +54,10 @@ public class EEWService {
     }
 
     private static final Duration WEBHOOK_REQUEST_TIMEOUT = Duration.ofSeconds(10);
+    /**
+     * Targets per webhook-sender request. Small enough that webhook-sender can start posting right away.
+     */
+    static final int SENDER_TARGETS_PER_REQUEST = 250;
 
     private final GatewayDiscordClient gateway;
     private final String avatarUrl;
@@ -76,13 +81,40 @@ public class EEWService {
             HttpClient httpClient,
             ConfigV2 config
     ) {
-        this(gateway, deliveryRegistry, destinationCleanup, avatarUrl, i18n, embedContext, executor, httpClient, config,
+        this(gateway, deliveryRegistry, destinationCleanup, avatarUrl, i18n, embedContext, executor, httpClient,
+                new WebhookSenderClient(httpClient, config.getWebhookSender()));
+    }
+
+    /**
+     * @param httpClient          client for direct webhook delivery
+     * @param webhookSenderClient client for webhook-sender, normally with its own HTTP/1.1 connection pool
+     */
+    public EEWService(
+            GatewayDiscordClient gateway,
+            DestinationDeliveryRegistry deliveryRegistry,
+            DestinationCleanup destinationCleanup,
+            String avatarUrl,
+            I18n i18n,
+            EmbedContext embedContext,
+            ScheduledExecutorService executor,
+            HttpClient httpClient,
+            WebhookSenderClient webhookSenderClient
+    ) {
+        this(gateway, deliveryRegistry, destinationCleanup, avatarUrl, i18n, embedContext, executor, httpClient, webhookSenderClient,
                 Schedulers.parallel());
     }
 
     EEWService(GatewayDiscordClient gateway, DestinationDeliveryRegistry deliveryRegistry,
                DestinationCleanup destinationCleanup, String avatarUrl, I18n i18n, EmbedContext embedContext,
                ScheduledExecutorService executor, HttpClient httpClient, ConfigV2 config, Scheduler deliveryScheduler) {
+        this(gateway, deliveryRegistry, destinationCleanup, avatarUrl, i18n, embedContext, executor, httpClient,
+                new WebhookSenderClient(httpClient, config.getWebhookSender()), deliveryScheduler);
+    }
+
+    private EEWService(GatewayDiscordClient gateway, DestinationDeliveryRegistry deliveryRegistry,
+                       DestinationCleanup destinationCleanup, String avatarUrl, I18n i18n, EmbedContext embedContext,
+                       ScheduledExecutorService executor, HttpClient httpClient, WebhookSenderClient webhookSenderClient,
+                       Scheduler deliveryScheduler) {
         this.gateway = gateway;
         this.deliveryRegistry = deliveryRegistry;
         this.destinationCleanup = destinationCleanup;
@@ -92,7 +124,7 @@ public class EEWService {
         this.executor = executor;
         this.httpClient = httpClient;
         this.deliveryScheduler = deliveryScheduler;
-        this.webhookSenderClient = new WebhookSenderClient(httpClient, config.getWebhookSender());
+        this.webhookSenderClient = webhookSenderClient;
     }
 
     public void sendMessage(final ChannelFilter filter, final Entity entity) {
@@ -294,80 +326,125 @@ public class EEWService {
         }
     }
 
+    /**
+     * Send through webhook-sender in batches of at most {@link #SENDER_TARGETS_PER_REQUEST} targets, all in flight at once.
+     * webhook-sender starts posting to Discord as soon as the first small batch arrives, instead of after parsing one
+     * request with every target. Each batch sends its pages in order and, if one fails, falls back for its own channels
+     * only, from that page on.
+     */
     private void sendWebhookSender(List<List<DiscordWebhookRequest>> webhookChunks, Map<Long, DeliveryTarget> webhookChannels,
                                    @Nullable WebhookSenderTargets preSerializedTargets, SenderFallback onError) {
-        Map<String, List<String>> targetsByLang = preSerializedTargets != null ? null : webhookChannels.values().stream()
-                .collect(Collectors.groupingBy(
-                        DeliveryTarget::lang,
-                        Collectors.mapping(DeliveryTarget::webhookUrl, Collectors.toList())
-                ));
+        List<Map<String, byte[]>> webhookJsonByChunkAndLang = new ArrayList<>(webhookChunks.size());
+        List<WebhookSenderBatch> batches;
+        try {
+            for (List<DiscordWebhookRequest> chunk : webhookChunks) {
+                Map<String, byte[]> jsonByLang = new HashMap<>();
+                for (DiscordWebhookRequest request : chunk)
+                    jsonByLang.put(request.getLang(), Codecs.GSON.toJson(request.getWebhook()).getBytes(StandardCharsets.UTF_8));
+                webhookJsonByChunkAndLang.add(jsonByLang);
+            }
+            WebhookSenderTargets targets = preSerializedTargets != null ? preSerializedTargets : WebhookSenderTargets.of(webhookChannels);
+            batches = targets.batches(SENDER_TARGETS_PER_REQUEST);
+        } catch (Exception e) {
+            Log.logger.error("Failed to prepare messages for webhook sender", e);
+            onError.onFailed(webhookChannels, 0);
+            return;
+        }
 
-        for (int chunkIndex = 0; chunkIndex < webhookChunks.size(); chunkIndex++) {
-            List<DiscordWebhookRequest> chunk = webhookChunks.get(chunkIndex);
-            try {
-                byte[] senderRequests = preSerializedTargets != null
-                        ? encodeSenderRequests(chunk, preSerializedTargets)
-                        : encodeSenderRequests(chunk, targetsByLang);
-                if (senderRequests == null)
-                    continue;
+        Map<String, String> mdcCtx = MDC.getCopyOfContextMap();
+        AtomicInteger requests = new AtomicInteger();
+        int[] currentChunk = new int[batches.size()];
+        List<CompletableFuture<Integer>> results = new ArrayList<>(batches.size());
+        for (int b = 0; b < batches.size(); b++)
+            results.add(sendSenderBatch(batches.get(b), webhookJsonByChunkAndLang, 0, currentChunk, b, requests, mdcCtx));
 
-                HttpResponse<String> response = this.webhookSenderClient.send(senderRequests);
-                if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                    Log.logger.error("Failed to send message to webhook sender: {} {}", response.statusCode(), LogSanitizer.maskDiscordWebhookUrlsInText(response.body()));
-                    onError.onFailed(webhookChannels, chunkIndex);
-                    return;
-                }
-                Log.logger.info("Sent message to webhook sender: {}", LogSanitizer.maskDiscordWebhookUrlsInText(response.body()));
-            } catch (InterruptedException e) {
-                Log.logger.error("Interrupted while sending messages to webhook sender", e);
-                onError.onFailed(webhookChannels, chunkIndex);
-                Thread.currentThread().interrupt();
-                return;
-            } catch (Exception e) {
-                Log.logger.error("Failed to send message to webhook sender", e);
-                onError.onFailed(webhookChannels, chunkIndex);
-                return;
+        boolean interrupted = false;
+        try {
+            CompletableFuture.allOf(results.toArray(new CompletableFuture[0])).get();
+        } catch (InterruptedException e) {
+            Log.logger.error("Interrupted while sending messages to webhook sender", e);
+            interrupted = true;
+        } catch (ExecutionException e) {
+            Log.logger.error("Failed to send message to webhook sender", e);
+        }
+
+        // Batches still in flight after an interrupt fall back from the chunk they were sending.
+        Map<Integer, Map<Long, DeliveryTarget>> failedFrom = new TreeMap<>();
+        int failedBatches = 0;
+        for (int b = 0; b < batches.size(); b++) {
+            CompletableFuture<Integer> result = results.get(b);
+            int fromChunk;
+            synchronized (currentChunk) {
+                fromChunk = result.isDone() && !result.isCompletedExceptionally() ? result.join() : currentChunk[b];
+            }
+            if (fromChunk < 0)
+                continue;
+            failedBatches++;
+            Map<Long, DeliveryTarget> channels = failedFrom.computeIfAbsent(fromChunk, k -> new HashMap<>());
+            for (long targetId : batches.get(b).targetIds()) {
+                DeliveryTarget target = webhookChannels.get(targetId);
+                if (target != null)
+                    channels.put(targetId, target);
             }
         }
-    }
 
-    private static byte[] encodeSenderRequests(List<DiscordWebhookRequest> chunk, Map<String, List<String>> targetsByLang) {
-        List<WebhookSenderRequest> requests = new ArrayList<>(chunk.size());
-        for (DiscordWebhookRequest webhookRequest : chunk) {
-            List<String> targets = targetsByLang.getOrDefault(webhookRequest.getLang(), Collections.emptyList());
-            if (!targets.isEmpty())
-                requests.add(new WebhookSenderRequest(targets, webhookRequest.getWebhook()));
+        if (failedBatches == 0) {
+            Log.logger.info("Sent message to webhook sender in {} request(s) of {} batch(es)", requests.get(), batches.size());
+        } else {
+            Log.logger.warn("Webhook sender failed for {} of {} batch(es); falling back to direct webhooks", failedBatches, batches.size());
+            failedFrom.forEach((fromChunk, channels) -> onError.onFailed(channels, fromChunk));
         }
-        return requests.isEmpty() ? null : Codecs.GSON.toJson(requests).getBytes(StandardCharsets.UTF_8);
+        if (interrupted)
+            Thread.currentThread().interrupt();
     }
-
-    private static final byte[] SENDER_REQUEST_TARGETS = "{\"targets\":[".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] SENDER_REQUEST_BODY = "],\"body\":".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] SENDER_REQUEST_RETRY_LIMIT = (",\"retry_limit\":" + WebhookSenderRequest.DEFAULT_RETRY_LIMIT + "}")
-            .getBytes(StandardCharsets.US_ASCII);
 
     /**
-     * Same JSON as {@link #encodeSenderRequests(List, Map)}, but splices in targets serialized when the snapshot was built.
+     * Send the batch's pages from {@code fromChunk} on, one after another.
+     *
+     * @return a future of the chunk index the batch failed at, or -1 when every page was accepted; never exceptional
      */
-    private static byte[] encodeSenderRequests(List<DiscordWebhookRequest> chunk, WebhookSenderTargets targets) {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write('[');
-        boolean empty = true;
-        for (DiscordWebhookRequest webhookRequest : chunk) {
-            String lang = webhookRequest.getLang();
-            if (targets.isEmpty(lang))
-                continue;
-            if (!empty)
-                out.write(',');
-            out.writeBytes(SENDER_REQUEST_TARGETS);
-            targets.writeTo(lang, out);
-            out.writeBytes(SENDER_REQUEST_BODY);
-            out.writeBytes(Codecs.GSON.toJson(webhookRequest.getWebhook()).getBytes(StandardCharsets.UTF_8));
-            out.writeBytes(SENDER_REQUEST_RETRY_LIMIT);
-            empty = false;
+    private CompletableFuture<Integer> sendSenderBatch(WebhookSenderBatch batch, List<Map<String, byte[]>> webhookJsonByChunkAndLang,
+                                                      int fromChunk, int[] currentChunk, int batchIndex, AtomicInteger requests,
+                                                      Map<String, String> mdcCtx) {
+        int chunk = fromChunk;
+        while (chunk < webhookJsonByChunkAndLang.size() && !webhookJsonByChunkAndLang.get(chunk).containsKey(batch.lang()))
+            chunk++;
+        if (chunk >= webhookJsonByChunkAndLang.size())
+            return CompletableFuture.completedFuture(-1);
+
+        final int chunkIndex = chunk;
+        synchronized (currentChunk) {
+            currentChunk[batchIndex] = chunkIndex;
         }
-        out.write(']');
-        return empty ? null : out.toByteArray();
+        CompletableFuture<HttpResponse<String>> response;
+        try {
+            requests.incrementAndGet();
+            response = this.webhookSenderClient.sendAsync(batch, webhookJsonByChunkAndLang.get(chunkIndex).get(batch.lang()));
+        } catch (Exception e) {
+            response = CompletableFuture.failedFuture(e);
+        }
+        return response.handle((res, ex) -> {
+            Map<String, String> prev = MDC.getCopyOfContextMap();
+            if (mdcCtx != null) MDC.setContextMap(mdcCtx);
+            else MDC.clear();
+            try {
+                if (ex != null) {
+                    Log.logger.error("Failed to send message to webhook sender: {}", LogSanitizer.safeExceptionMessage(ex));
+                    return false;
+                }
+                if (res.statusCode() < 200 || res.statusCode() >= 300) {
+                    Log.logger.error("Failed to send message to webhook sender: {} {}", res.statusCode(), LogSanitizer.maskDiscordWebhookUrlsInText(res.body()));
+                    return false;
+                }
+                Log.logger.debug("Sent message to webhook sender: {}", LogSanitizer.maskDiscordWebhookUrlsInText(res.body()));
+                return true;
+            } finally {
+                if (prev != null) MDC.setContextMap(prev);
+                else MDC.clear();
+            }
+        }).thenCompose(accepted -> accepted
+                ? sendSenderBatch(batch, webhookJsonByChunkAndLang, chunkIndex + 1, currentChunk, batchIndex, requests, mdcCtx)
+                : CompletableFuture.completedFuture(chunkIndex));
     }
 
     Mono<Message> directSendMessagePassErrors(long channelId, MessageCreateSpec spec) {

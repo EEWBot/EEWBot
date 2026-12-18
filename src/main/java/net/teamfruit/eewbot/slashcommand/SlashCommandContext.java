@@ -2,6 +2,7 @@ package net.teamfruit.eewbot.slashcommand;
 
 import discord4j.core.GatewayDiscordClient;
 import net.teamfruit.eewbot.QuakeInfoStore;
+import net.teamfruit.eewbot.WebhookSenderClient;
 import net.teamfruit.eewbot.entity.renderer.RendererQueryFactory;
 import net.teamfruit.eewbot.i18n.I18n;
 import net.teamfruit.eewbot.registry.IntensityEmojiRegistry;
@@ -17,6 +18,7 @@ public record SlashCommandContext(
         ConfigV2 config,
         GatewayDiscordClient client,
         HttpClient httpClient,
+        WebhookSenderClient webhookSenderClient,
         String username,
         String avatarUrl,
         RendererQueryFactory rendererQueryFactory,

@@ -1,11 +1,8 @@
 package net.teamfruit.eewbot.registry.destination.delivery;
 
-import net.teamfruit.eewbot.Codecs;
 import net.teamfruit.eewbot.entity.SeismicIntensity;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 
-import java.io.ByteArrayOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
@@ -15,7 +12,8 @@ import java.util.*;
  * optionally a decimation setting and optionally a maximum intensity. Channels are bucketed by
  * (kind, decimation, lang) and each bucket is sorted by minimum intensity, so the channels that pass
  * an intensity filter are always a prefix of the bucket. Each bucket keeps one UTF-8 buffer of its
- * JSON-encoded webhook URLs plus the end offset of every prefix, so a lookup is a binary search.
+ * JSON-encoded webhook URLs plus the end offset of every entry, so a lookup is a binary search and
+ * any run of entries can be sent as a webhook-sender batch without copying.
  */
 final class WebhookTargetsIndex {
 
@@ -25,15 +23,17 @@ final class WebhookTargetsIndex {
 
     /**
      * @param codes minimum intensity codes, ascending; channels without one sort last
-     * @param ends  ends[k] is the byte length of the first k JSON strings joined with commas
+     * @param all   every channel of the bucket, in the same order
      */
-    private record Bucket(int[] codes, int[] ends, byte[] json) {
+    private record Bucket(int[] codes, WebhookSenderTargets.Slice all) {
 
-        int prefixEnd(SeismicIntensity intensity) {
+        /**
+         * Number of channels whose minimum intensity is at most the filter's.
+         */
+        int prefixCount(SeismicIntensity intensity) {
             if (intensity == null) {
-                return this.ends[this.codes.length];
+                return this.codes.length;
             }
-            // Number of channels whose minimum intensity is at most the filter's.
             int lo = 0, hi = this.codes.length;
             int code = intensity.getCode();
             while (lo < hi) {
@@ -41,7 +41,7 @@ final class WebhookTargetsIndex {
                 if (this.codes[mid] <= code) lo = mid + 1;
                 else hi = mid;
             }
-            return this.ends[lo];
+            return lo;
         }
     }
 
@@ -92,21 +92,15 @@ final class WebhookTargetsIndex {
     private static Bucket buildBucket(List<DeliverySnapshot.DeliveryChannel> channels, Map<String, byte[]> encodedUrls) {
         channels.sort(Comparator.comparingInt(WebhookTargetsIndex::intensityCode));
         int[] codes = new int[channels.size()];
-        int[] ends = new int[channels.size() + 1];
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        long[] ids = new long[channels.size()];
+        List<String> urls = new ArrayList<>(channels.size());
         for (int i = 0; i < channels.size(); i++) {
             DeliverySnapshot.DeliveryChannel channel = channels.get(i);
             codes[i] = intensityCode(channel);
-            if (i > 0) {
-                out.write(',');
-            }
-            // Same encoder as the generic path, so both produce byte-identical strings.
-            byte[] url = encodedUrls.computeIfAbsent(channel.webhook().getUrl(),
-                    u -> Codecs.GSON.toJson(u).getBytes(StandardCharsets.UTF_8));
-            out.write(url, 0, url.length);
-            ends[i + 1] = out.size();
+            ids[i] = channel.targetId();
+            urls.add(channel.webhook().getUrl());
         }
-        return new Bucket(codes, ends, out.toByteArray());
+        return new Bucket(codes, WebhookSenderTargets.Slice.encode(urls, ids, encodedUrls));
     }
 
     /**
@@ -142,10 +136,10 @@ final class WebhookTargetsIndex {
             }
             for (Map.Entry<String, Bucket> entry : byDecimation.get(decimation).entrySet()) {
                 Bucket bucket = entry.getValue();
-                int end = bucket.prefixEnd(intensity);
-                if (end > 0) {
+                int count = bucket.prefixCount(intensity);
+                if (count > 0) {
                     slices.computeIfAbsent(entry.getKey(), k -> new ArrayList<>(2))
-                            .add(new WebhookSenderTargets.Slice(bucket.json(), end));
+                            .add(bucket.all().prefix(count));
                 }
             }
         }

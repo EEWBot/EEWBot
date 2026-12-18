@@ -7,10 +7,8 @@ import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 import net.teamfruit.eewbot.registry.destination.model.ChannelWebhook;
 import org.junit.jupiter.api.Test;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
-import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -60,20 +58,41 @@ class WebhookTargetsIndexTest {
             DeliverySnapshot snapshot = randomSnapshot(seed, 300);
             for (ChannelFilter filter : supportedFilters()) {
                 DeliveryPartition partition = snapshot.getPartitionedByWebhook(filter);
-                WebhookSenderTargets targets = partition.webhookSenderTargets();
-                assertThat(targets).isNotNull();
-
-                Map<String, List<String>> expected = partition.webhook().values().stream()
-                        .collect(Collectors.groupingBy(DeliveryTarget::lang,
-                                Collectors.mapping(DeliveryTarget::webhookUrl, Collectors.toList())));
-                for (String lang : LANGS) {
-                    List<String> want = expected.getOrDefault(lang, List.of());
-                    assertThat(targets.isEmpty(lang)).isEqualTo(want.isEmpty());
-                    assertThat(decode(targets, lang)).containsExactlyInAnyOrderElementsOf(want);
+                assertThat(partition.webhookSenderTargets()).isNotNull();
+                for (int maxTargets : new int[]{1, 7, 250}) {
+                    assertBatchesCover(partition.webhookSenderTargets().batches(maxTargets), partition.webhook(), maxTargets);
                 }
-                assertThat(targets.isEmpty("ko_kp")).isTrue();
             }
         }
+    }
+
+    @Test
+    void genericTargetsBatchTheGivenChannels() {
+        DeliverySnapshot snapshot = randomSnapshot(3, 300);
+        Map<Long, DeliveryTarget> webhook = snapshot.getPartitionedByWebhook(null).webhook();
+        for (int maxTargets : new int[]{1, 7, 250, 10_000}) {
+            assertBatchesCover(WebhookSenderTargets.of(webhook).batches(maxTargets), webhook, maxTargets);
+        }
+        assertThat(WebhookSenderTargets.of(Map.of()).batches(10)).isEmpty();
+    }
+
+    /**
+     * Every webhook channel is in exactly one batch of its language, its URL at the position of its ID.
+     */
+    private static void assertBatchesCover(List<WebhookSenderBatch> batches, Map<Long, DeliveryTarget> webhook, int maxTargets) {
+        List<Long> seen = new ArrayList<>();
+        for (WebhookSenderBatch batch : batches) {
+            List<String> urls = decode(batch);
+            assertThat(urls).hasSize(batch.targetIds().length).isNotEmpty().hasSizeLessThanOrEqualTo(maxTargets);
+            for (int i = 0; i < urls.size(); i++) {
+                DeliveryTarget target = webhook.get(batch.targetIds()[i]);
+                assertThat(target).isNotNull();
+                assertThat(target.lang()).isEqualTo(batch.lang());
+                assertThat(urls.get(i)).isEqualTo(target.webhookUrl());
+                seen.add(target.targetId());
+            }
+        }
+        assertThat(seen).containsExactlyInAnyOrderElementsOf(webhook.keySet());
     }
 
     @Test
@@ -99,20 +118,18 @@ class WebhookTargetsIndexTest {
         DeliverySnapshot snapshot = new DeliverySnapshot(1L, List.of(new DeliverySnapshot.DeliveryChannel(
                 1L, 1L, 2L, null, false, false, false, false, true, SeismicIntensity.ONE, "ja_jp",
                 ChannelWebhook.of(1L, "a", 2L))));
-        WebhookSenderTargets targets = snapshot.getPartitionedByWebhook(EEWFilterClassifier.classifyTsunami()).webhookSenderTargets();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        targets.writeTo("ja_jp", out);
-        assertThat(out.toString(StandardCharsets.UTF_8))
+        List<WebhookSenderBatch> batches = snapshot.getPartitionedByWebhook(EEWFilterClassifier.classifyTsunami())
+                .webhookSenderTargets().batches(250);
+        assertThat(batches).hasSize(1);
+        WebhookSenderBatch batch = batches.getFirst();
+        assertThat(new String(batch.json(), batch.offset(), batch.length(), StandardCharsets.UTF_8))
                 .isEqualTo("\"https://discord.com/api/webhooks/1/a?thread_id\\u003d2\"");
     }
 
-    private static List<String> decode(WebhookSenderTargets targets, String lang) {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write('[');
-        targets.writeTo(lang, out);
-        out.write(']');
+    private static List<String> decode(WebhookSenderBatch batch) {
+        String json = "[" + new String(batch.json(), batch.offset(), batch.length(), StandardCharsets.UTF_8) + "]";
         List<String> urls = new ArrayList<>();
-        JsonParser.parseString(out.toString(StandardCharsets.UTF_8)).getAsJsonArray().forEach(e -> urls.add(e.getAsString()));
+        JsonParser.parseString(json).getAsJsonArray().forEach(e -> urls.add(e.getAsString()));
         return urls;
     }
 }
