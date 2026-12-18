@@ -80,6 +80,9 @@ public final class DeliverySnapshot {
                 withoutWebhook.add(channel);
             }
         }
+        // Sorted once here for every filter's pre-serialized targets (see WebhookTargetsIndex); the targets
+        // array is derived from the sorted one, so both stay index-aligned.
+        withWebhook.sort(WebhookTargetsIndex.BY_MIN_INTENSITY);
         this.webhookChannels = withWebhook.toArray(new DeliveryChannel[0]);
         this.webhookTargets = toTargets(this.webhookChannels);
         this.directChannels = withoutWebhook.toArray(new DeliveryChannel[0]);

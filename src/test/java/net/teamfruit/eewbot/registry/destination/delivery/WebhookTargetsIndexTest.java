@@ -168,6 +168,29 @@ class WebhookTargetsIndexTest {
     }
 
     @Test
+    void indexRequiresChannelsSortedByMinimumIntensity() {
+        DeliverySnapshot.DeliveryChannel strong = new DeliverySnapshot.DeliveryChannel(1L, 1L, null, null, true, false, false, false, false,
+                SeismicIntensity.SEVEN, "ja_jp", ChannelWebhook.of(1L, "a"));
+        DeliverySnapshot.DeliveryChannel weak = new DeliverySnapshot.DeliveryChannel(2L, 2L, null, null, true, false, false, false, false,
+                SeismicIntensity.ONE, "ja_jp", ChannelWebhook.of(2L, "b"));
+        DeliverySnapshot.DeliveryChannel none = new DeliverySnapshot.DeliveryChannel(3L, 3L, null, null, true, false, false, false, false,
+                null, "ja_jp", ChannelWebhook.of(3L, "c"));
+
+        new WebhookTargetsIndex(new DeliverySnapshot.DeliveryChannel[]{weak, strong, none});
+        assertThatThrownBy(() -> new WebhookTargetsIndex(new DeliverySnapshot.DeliveryChannel[]{strong, weak}))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new WebhookTargetsIndex(new DeliverySnapshot.DeliveryChannel[]{none, weak}))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // The snapshot sorts channels given in any order, keeping the right targets per channel.
+        DeliverySnapshot snapshot = new DeliverySnapshot(1L, List.of(none, strong, weak));
+        DeliveryPartition partition = snapshot.getPartitionedByWebhook(ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.FOUR).build());
+        assertThat(partition.webhook()).containsOnlyKeys(2L);
+        assertThat(partition.webhook().get(2L).webhookUrl()).isEqualTo(weak.webhook().getUrl());
+        assertBatchesCover(partition.webhookSenderTargets().batches(250), partition.webhook(), 250);
+    }
+
+    @Test
     void webhookMapIsBuiltOnlyWhenAskedFor() {
         AtomicInteger builds = new AtomicInteger();
         Map<Long, DeliveryTarget> map = Map.of(1L, new DeliveryTarget(1L, "ja_jp", "https://discord.com/api/webhooks/1/a"));

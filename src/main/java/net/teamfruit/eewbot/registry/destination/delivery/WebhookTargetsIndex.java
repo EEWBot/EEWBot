@@ -28,8 +28,9 @@ final class WebhookTargetsIndex {
 
     /**
      * Minimum intensity ascending, channels without one last: the order in which passing the threshold is monotonic.
+     * The snapshot sorts its webhook channels this way once; filtering keeps the order, so no selection sorts again.
      */
-    private static final Comparator<DeliverySnapshot.DeliveryChannel> BY_MIN_INTENSITY = Comparator.comparing(
+    static final Comparator<DeliverySnapshot.DeliveryChannel> BY_MIN_INTENSITY = Comparator.comparing(
             DeliverySnapshot.DeliveryChannel::minIntensity,
             Comparator.nullsLast(Comparator.comparingInt(SeismicIntensity::getCode)));
 
@@ -58,7 +59,15 @@ final class WebhookTargetsIndex {
     private final Map<List<Object>, Map<String, Bucket>> selections = new ConcurrentHashMap<>();
     private final Map<String, byte[]> encodedUrls = new ConcurrentHashMap<>();
 
+    /**
+     * @param webhookChannels webhook channels sorted by {@link #BY_MIN_INTENSITY}
+     */
     WebhookTargetsIndex(DeliverySnapshot.DeliveryChannel[] webhookChannels) {
+        // Prefix lookups rely on the order; a caller that stopped sorting must fail loudly, not select wrongly.
+        for (int i = 1; i < webhookChannels.length; i++) {
+            if (BY_MIN_INTENSITY.compare(webhookChannels[i - 1], webhookChannels[i]) > 0)
+                throw new IllegalArgumentException("Webhook channels must be sorted by minimum intensity");
+        }
         this.webhookChannels = webhookChannels;
     }
 
@@ -112,6 +121,7 @@ final class WebhookTargetsIndex {
     }
 
     private Map<String, Bucket> build(ChannelFilter filter) {
+        // One pass in the snapshot's order: every language's list comes out already sorted.
         Map<String, List<DeliverySnapshot.DeliveryChannel>> byLang = new HashMap<>();
         for (DeliverySnapshot.DeliveryChannel channel : this.webhookChannels) {
             if (filter.testIgnoringIntensity(channel)) {
@@ -123,8 +133,10 @@ final class WebhookTargetsIndex {
         return Collections.unmodifiableMap(buckets);
     }
 
+    /**
+     * @param channels channels in {@link #BY_MIN_INTENSITY} order, as filtered from the snapshot's sorted array
+     */
     private Bucket buildBucket(List<DeliverySnapshot.DeliveryChannel> channels) {
-        channels.sort(BY_MIN_INTENSITY);
         SeismicIntensity[] minIntensities = new SeismicIntensity[channels.size()];
         long[] ids = new long[channels.size()];
         List<String> urls = new ArrayList<>(channels.size());
