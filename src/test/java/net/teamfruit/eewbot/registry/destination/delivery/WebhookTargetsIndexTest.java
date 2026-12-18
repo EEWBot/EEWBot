@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WebhookTargetsIndexTest {
 
@@ -101,9 +102,9 @@ class WebhookTargetsIndexTest {
         List<Long> seen = new ArrayList<>();
         for (WebhookSenderBatch batch : batches) {
             List<String> urls = decode(batch);
-            assertThat(urls).hasSize(batch.targetIds().length).isNotEmpty().hasSizeLessThanOrEqualTo(maxTargets);
+            assertThat(urls).hasSize(batch.targetCount()).isNotEmpty().hasSizeLessThanOrEqualTo(maxTargets);
             for (int i = 0; i < urls.size(); i++) {
-                DeliveryTarget target = webhook.get(batch.targetIds()[i]);
+                DeliveryTarget target = webhook.get(batch.targetId(i));
                 assertThat(target).isNotNull();
                 assertThat(target.lang()).isEqualTo(batch.lang());
                 assertThat(urls.get(i)).isEqualTo(target.webhookUrl());
@@ -111,6 +112,26 @@ class WebhookTargetsIndexTest {
             }
         }
         assertThat(seen).containsExactlyInAnyOrderElementsOf(webhook.keySet());
+    }
+
+    @Test
+    void batchesShareTheTargetIdArrayInsteadOfCopyingIt() {
+        DeliverySnapshot snapshot = randomSnapshot(2, 300);
+        List<WebhookSenderBatch> batches = snapshot.getPartitionedByWebhook(EEWFilterClassifier.classifyTsunami())
+                .webhookSenderTargets().batches(7);
+        Map<String, List<WebhookSenderBatch>> byLang = batches.stream().collect(Collectors.groupingBy(WebhookSenderBatch::lang));
+        for (List<WebhookSenderBatch> langBatches : byLang.values()) {
+            // One array per language bucket, covered by consecutive ranges.
+            long[] ids = langBatches.getFirst().ids();
+            int expectedFrom = 0;
+            for (WebhookSenderBatch batch : langBatches) {
+                assertThat(batch.ids()).isSameAs(ids);
+                assertThat(batch.idsFrom()).isEqualTo(expectedFrom);
+                expectedFrom = batch.idsTo();
+            }
+        }
+        WebhookSenderBatch batch = batches.getFirst();
+        assertThatThrownBy(() -> batch.targetId(batch.targetCount())).isInstanceOf(IndexOutOfBoundsException.class);
     }
 
     @Test

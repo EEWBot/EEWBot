@@ -98,7 +98,7 @@ public final class WebhookSenderTargets {
 
     /**
      * Split the targets into per-language batches of at most {@code maxTargets} targets each.
-     * Batches reference the encoded buffers; nothing is copied but the target IDs.
+     * Batches reference the encoded buffers and the target ID arrays; nothing is copied.
      */
     public List<WebhookSenderBatch> batches(int maxTargets) {
         if (maxTargets <= 0) {
@@ -112,7 +112,7 @@ public final class WebhookSenderTargets {
                     // Entry k starts right after the comma that follows entry k-1.
                     int offset = from == 0 ? 0 : slice.ends()[from] + 1;
                     batches.add(new WebhookSenderBatch(lang, slice.json(), offset, slice.ends()[to] - offset,
-                            Arrays.copyOfRange(slice.ids(), from, to)));
+                            slice.ids(), from, to));
                 }
             }
         });

@@ -406,7 +406,9 @@ public class EEWService {
                 continue;
             failedBatches++;
             Map<Long, DeliveryTarget> channels = failedFrom.computeIfAbsent(fromChunk, k -> new HashMap<>());
-            for (long targetId : batches.get(b).targetIds()) {
+            WebhookSenderBatch batch = batches.get(b);
+            for (int i = 0; i < batch.targetCount(); i++) {
+                long targetId = batch.targetId(i);
                 DeliveryTarget target = partition.webhook().get(targetId);
                 if (target != null)
                     channels.put(targetId, target);
