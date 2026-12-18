@@ -19,7 +19,13 @@ import java.util.concurrent.CompletableFuture;
 /** Existing webhook-sender transport shared by delivery and local Interactions. */
 public final class WebhookSenderClient {
 
-    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
+    /**
+     * webhook-sender answers once it has parsed and queued a request (its queue is unbounded), without waiting for
+     * Discord, so a healthy sender replies within milliseconds. A short timeout lets a stalled sender fall back to
+     * direct webhooks quickly; it also bounds how long an interrupted delivery waits for requests in flight.
+     */
+    static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(1);
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(1);
 
     // [{"targets":[...],"body":{...},"retry_limit":10}], the JSON Gson writes for List.of(WebhookSenderRequest).
     private static final byte[] REQUEST_TARGETS = "[{\"targets\":[".getBytes(StandardCharsets.US_ASCII);
@@ -38,7 +44,7 @@ public final class WebhookSenderClient {
     public WebhookSenderClient(ConfigV2.WebhookSender config) {
         this(HttpClient.newBuilder()
                 .version(httpVersionFor(config.getAddress()))
-                .connectTimeout(Duration.ofSeconds(10))
+                .connectTimeout(CONNECT_TIMEOUT)
                 .build(), config);
     }
 
