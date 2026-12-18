@@ -82,7 +82,7 @@ public class EEWBotFactory {
         List<Disposable> subscriptions = new ArrayList<>();
         try {
             HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
-            // webhook-sender gets its own HTTP/1.1 connection pool (no h2c upgrade over plain http://).
+            // webhook-sender gets its own connection pool: HTTP/1.1 over http:// (no h2c upgrade), HTTP/2 over https://.
             WebhookSenderClient webhookSenderClient = new WebhookSenderClient(config.getWebhookSender());
 
             // 5. Initialize I18n and renderer
