@@ -245,19 +245,19 @@ class EEWFilterClassifierTest {
     }
 
     /**
-     * Every selection a classifier can produce must be warmed up at startup. Classifiers taking only booleans
-     * and intensities are exercised with every argument combination; others need an explicit case below,
-     * and a classifier that is neither fails here.
+     * Every filter set a classifier can produce (one filter, or a cancellation's list matched as a whole) must be
+     * warmed up at startup. Classifiers taking only booleans and intensities are exercised with every argument
+     * combination; others need an explicit case below, and a classifier that is neither fails here.
      */
     @Test
-    void deliveryFiltersCoverEverySelectionTheClassifiersProduce() throws Exception {
-        java.util.Set<List<Object>> warmed = new java.util.HashSet<>();
-        EEWFilterClassifier.deliveryFilters().forEach(filter -> warmed.add(filter.selectionKey()));
+    void deliveryFilterSetsCoverEverySetTheClassifiersProduce() throws Exception {
+        java.util.Set<List<List<Object>>> warmed = new java.util.HashSet<>();
+        EEWFilterClassifier.deliveryFilterSets().forEach(set -> warmed.add(keyOf(set)));
 
         java.util.Set<String> explicitlyCovered = java.util.Set.of("classifyDmdataCancellation", "classifyQuakeInfoCancellation");
-        List<ChannelFilter> produced = new java.util.ArrayList<>();
+        List<List<ChannelFilter>> produced = new java.util.ArrayList<>();
         for (java.lang.reflect.Method method : EEWFilterClassifier.class.getDeclaredMethods()) {
-            if (!java.lang.reflect.Modifier.isPublic(method.getModifiers()) || method.getName().equals("deliveryFilters")
+            if (!java.lang.reflect.Modifier.isPublic(method.getModifiers()) || method.getName().equals("deliveryFilterSets")
                     || method.getReturnType() != ChannelFilter.class && method.getReturnType() != List.class)
                 continue;
             if (explicitlyCovered.contains(method.getName()))
@@ -266,25 +266,29 @@ class EEWFilterClassifierTest {
             assertThat(argumentLists).as("%s takes arguments this test cannot generate: cover it explicitly", method).isNotNull();
             for (List<Object> args : argumentLists) {
                 Object result = method.invoke(null, args.toArray());
-                if (result instanceof ChannelFilter filter) produced.add(filter);
-                else for (Object filter : (List<?>) result) produced.add((ChannelFilter) filter);
+                if (result instanceof ChannelFilter filter) produced.add(List.of(filter));
+                else produced.add(((List<?>) result).stream().map(ChannelFilter.class::cast).toList());
             }
         }
         for (SeismicIntensity warning : intensitiesOrNull()) {
             for (SeismicIntensity forecast : intensitiesOrNull()) {
-                produced.addAll(EEWFilterClassifier.classifyDmdataCancellation(new DeliveryHistory(warning, forecast)));
+                produced.add(EEWFilterClassifier.classifyDmdataCancellation(new DeliveryHistory(warning, forecast)));
             }
         }
         for (SeismicIntensity intensity : intensitiesOrNull()) {
             for (boolean complete : new boolean[]{true, false}) {
-                produced.add(EEWFilterClassifier.classifyQuakeInfoCancellation(new QuakeInfoStore.DeliveryHistory(intensity, complete, "test")));
+                produced.add(List.of(EEWFilterClassifier.classifyQuakeInfoCancellation(new QuakeInfoStore.DeliveryHistory(intensity, complete, "test"))));
             }
         }
 
         assertThat(produced).isNotEmpty();
-        for (ChannelFilter filter : produced) {
-            assertThat(warmed).as("selection of %s", filter.selectionKey()).contains(filter.selectionKey());
+        for (List<ChannelFilter> set : produced) {
+            assertThat(warmed).as("filter set %s", keyOf(set)).contains(keyOf(set));
         }
+    }
+
+    private static List<List<Object>> keyOf(List<ChannelFilter> filters) {
+        return filters.stream().map(ChannelFilter::selectionKey).toList();
     }
 
     private static List<SeismicIntensity> intensitiesOrNull() {

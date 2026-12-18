@@ -7,11 +7,13 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Pre-serialized webhook-sender targets, memoized per filter.
+ * Pre-serialized webhook-sender targets, memoized per filter set (a single filter, or the filters of a delivery
+ * that matches any of them, such as an EEW cancellation).
  * <p>
  * The index knows nothing about event kinds: which channels a filter selects is decided by
  * {@link ChannelFilter#testIgnoringIntensity} alone, so a new kind of information needs no change here.
- * For each {@link ChannelFilter#selectionKey()} the selected channels are bucketed by language and sorted
+ * For each list of {@link ChannelFilter#selectionKey()}s, the selected channels are grouped by which filters they
+ * match, then bucketed by language and sorted
  * by minimum intensity, so the channels that also pass the filter's intensity threshold are always a prefix
  * of each bucket, whose length per threshold is kept in a small table. Each bucket keeps one UTF-8 buffer of its
  * JSON-encoded webhook URLs plus the end offset of every entry, so a lookup is a table read and any run of entries
@@ -26,6 +28,11 @@ final class WebhookTargetsIndex {
      * Bound on memoized selections; filters past it are served by the generic encoder instead.
      */
     static final int MAX_SELECTIONS = 64;
+
+    /**
+     * Bound on the filters of one set (a set of k filters has up to 2^k - 1 groups); larger sets use the generic encoder.
+     */
+    static final int MAX_FILTERS_PER_SET = 4;
 
     /**
      * Minimum intensity ascending, channels without one last: the order in which passing the threshold is monotonic.
@@ -58,8 +65,17 @@ final class WebhookTargetsIndex {
         }
     }
 
+    /**
+     * The channels a set of filters selects, grouped by which of the filters they match.
+     *
+     * @param groups membership bit mask (bit i set: matches filter i, ignoring intensity) -> lang -> bucket;
+     *               groups are disjoint, so their union has no duplicates
+     */
+    private record Selection(Map<Integer, Map<String, Bucket>> groups) {
+    }
+
     private final DeliverySnapshot.DeliveryChannel[] webhookChannels;
-    private final Map<List<Object>, Map<String, Bucket>> selections = new ConcurrentHashMap<>();
+    private final Map<List<List<Object>>, Selection> selections = new ConcurrentHashMap<>();
     private final Map<String, byte[]> encodedUrls = new ConcurrentHashMap<>();
 
     /**
@@ -75,11 +91,13 @@ final class WebhookTargetsIndex {
     }
 
     /**
-     * Build the buckets of the given filters now, so their first delivery does not pay for it.
+     * Build the selections of the given filter sets now, so their first delivery does not pay for it.
      */
-    void warmUp(Collection<ChannelFilter> filters) {
-        for (ChannelFilter filter : filters) {
-            bucketsFor(filter);
+    void warmUp(Collection<List<ChannelFilter>> filterSets) {
+        for (List<ChannelFilter> filters : filterSets) {
+            if (isServed(filters)) {
+                selectionFor(filters);
+            }
         }
     }
 
@@ -88,52 +106,86 @@ final class WebhookTargetsIndex {
     }
 
     /**
-     * Look up the pre-serialized targets for a filter.
+     * Look up the pre-serialized targets of the channels matching any of the filters.
+     * <p>
+     * Within a group, a channel passes if it passes the intensity threshold of any filter it matches. Each threshold
+     * is passed by a prefix of the group, so passing any of them is the longest of those prefixes.
      *
-     * @return the targets, or {@code null} if the filter is {@code null}, has an intensity criterion without
-     * a value, or there are too many distinct filters to memoize
+     * @return the targets, or {@code null} if a filter is {@code null} or has an intensity criterion without a value,
+     * there are no or too many filters, or too many distinct filter sets to memoize
      */
-    WebhookSenderTargets lookup(ChannelFilter filter) {
-        if (filter == null || filter.isIntensityPresent() && filter.getIntensity() == null) {
+    WebhookSenderTargets lookup(List<ChannelFilter> filters) {
+        if (!isServed(filters)) {
             return null;
         }
-        Map<String, Bucket> buckets = bucketsFor(filter);
-        if (buckets == null) {
+        Selection selection = selectionFor(filters);
+        if (selection == null) {
             return null;
         }
-        Map<String, WebhookSenderTargets.Slice[]> slices = new HashMap<>(DeliverySnapshot.capacityFor(buckets.size()));
-        buckets.forEach((lang, bucket) -> {
-            int count = bucket.prefixCount(filter);
-            if (count > 0) {
-                slices.put(lang, new WebhookSenderTargets.Slice[]{bucket.all().prefix(count)});
+        Map<String, List<WebhookSenderTargets.Slice>> slices = new HashMap<>();
+        selection.groups().forEach((mask, buckets) -> buckets.forEach((lang, bucket) -> {
+            int count = 0;
+            for (int i = 0; i < filters.size(); i++) {
+                if ((mask & (1 << i)) != 0)
+                    count = Math.max(count, bucket.prefixCount(filters.get(i)));
             }
-        });
-        return new WebhookSenderTargets(slices);
+            if (count > 0) {
+                slices.computeIfAbsent(lang, k -> new ArrayList<>()).add(bucket.all().prefix(count));
+            }
+        }));
+        Map<String, WebhookSenderTargets.Slice[]> result = new HashMap<>(DeliverySnapshot.capacityFor(slices.size()));
+        slices.forEach((lang, list) -> result.put(lang, list.toArray(new WebhookSenderTargets.Slice[0])));
+        return new WebhookSenderTargets(result);
     }
 
-    private Map<String, Bucket> bucketsFor(ChannelFilter filter) {
-        List<Object> key = filter.selectionKey();
-        Map<String, Bucket> buckets = this.selections.get(key);
-        if (buckets != null) {
-            return buckets;
+    private static boolean isServed(List<ChannelFilter> filters) {
+        if (filters.isEmpty() || filters.size() > MAX_FILTERS_PER_SET) {
+            return false;
+        }
+        for (ChannelFilter filter : filters) {
+            if (filter == null || filter.isIntensityPresent() && filter.getIntensity() == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private Selection selectionFor(List<ChannelFilter> filters) {
+        List<List<Object>> key = new ArrayList<>(filters.size());
+        for (ChannelFilter filter : filters) {
+            key.add(filter.selectionKey());
+        }
+        Selection selection = this.selections.get(key);
+        if (selection != null) {
+            return selection;
         }
         if (this.selections.size() >= MAX_SELECTIONS) {
             return null;
         }
-        return this.selections.computeIfAbsent(key, k -> build(filter));
+        return this.selections.computeIfAbsent(List.copyOf(key), k -> build(filters));
     }
 
-    private Map<String, Bucket> build(ChannelFilter filter) {
-        // One pass in the snapshot's order: every language's list comes out already sorted.
-        Map<String, List<DeliverySnapshot.DeliveryChannel>> byLang = new HashMap<>();
+    private Selection build(List<ChannelFilter> filters) {
+        // One pass in the snapshot's order: every group's and language's list comes out already sorted.
+        Map<Integer, Map<String, List<DeliverySnapshot.DeliveryChannel>>> grouped = new HashMap<>();
         for (DeliverySnapshot.DeliveryChannel channel : this.webhookChannels) {
-            if (filter.testIgnoringIntensity(channel)) {
-                byLang.computeIfAbsent(channel.lang(), k -> new ArrayList<>()).add(channel);
+            int mask = 0;
+            for (int i = 0; i < filters.size(); i++) {
+                if (filters.get(i).testIgnoringIntensity(channel))
+                    mask |= 1 << i;
+            }
+            if (mask != 0) {
+                grouped.computeIfAbsent(mask, k -> new HashMap<>())
+                        .computeIfAbsent(channel.lang(), k -> new ArrayList<>()).add(channel);
             }
         }
-        Map<String, Bucket> buckets = new HashMap<>(DeliverySnapshot.capacityFor(byLang.size()));
-        byLang.forEach((lang, channels) -> buckets.put(lang, buildBucket(channels)));
-        return Collections.unmodifiableMap(buckets);
+        Map<Integer, Map<String, Bucket>> groups = new HashMap<>(DeliverySnapshot.capacityFor(grouped.size()));
+        grouped.forEach((mask, byLang) -> {
+            Map<String, Bucket> buckets = new HashMap<>(DeliverySnapshot.capacityFor(byLang.size()));
+            byLang.forEach((lang, channels) -> buckets.put(lang, buildBucket(channels)));
+            groups.put(mask, Collections.unmodifiableMap(buckets));
+        });
+        return new Selection(Collections.unmodifiableMap(groups));
     }
 
     /**

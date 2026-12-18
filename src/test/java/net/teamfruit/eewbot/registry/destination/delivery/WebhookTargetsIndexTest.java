@@ -88,6 +88,85 @@ class WebhookTargetsIndexTest {
         }
     }
 
+    /**
+     * A filter set (such as an EEW cancellation's) selects the union of what its filters select, each channel once,
+     * whichever filters a channel matches and whatever their intensity thresholds.
+     */
+    @Test
+    void preSerializedTargetsOfAFilterSetMatchTheUnionOfItsFilters() {
+        List<List<ChannelFilter>> sets = new ArrayList<>();
+        List<SeismicIntensity> intensitiesOrNull = new ArrayList<>(Arrays.asList(SeismicIntensity.values()));
+        intensitiesOrNull.add(null);
+        for (SeismicIntensity warning : intensitiesOrNull) {
+            for (SeismicIntensity forecast : intensitiesOrNull) {
+                sets.add(EEWFilterClassifier.classifyDmdataCancellation(
+                        new net.teamfruit.eewbot.entity.dmdata.DmdataEEWUpdate.DeliveryHistory(warning, forecast)));
+            }
+        }
+        List<ChannelFilter> filters = filters();
+        Random random = new Random(42);
+        for (int i = 0; i < 40; i++) {
+            List<ChannelFilter> set = new ArrayList<>();
+            for (int k = 2 + random.nextInt(WebhookTargetsIndex.MAX_FILTERS_PER_SET - 1); k > 0; k--)
+                set.add(filters.get(random.nextInt(filters.size())));
+            sets.add(set);
+        }
+
+        for (long seed = 0; seed < 10; seed++) {
+            DeliverySnapshot snapshot = randomSnapshot(seed, 300);
+            for (List<ChannelFilter> set : sets) {
+                Map<Long, DeliveryTarget> webhook = new HashMap<>();
+                Map<Long, DeliveryTarget> direct = new HashMap<>();
+                for (ChannelFilter filter : set) {
+                    DeliveryPartition single = randomSnapshot(seed, 300).getPartitionedByWebhook(filter);
+                    webhook.putAll(single.webhook());
+                    direct.putAll(single.direct());
+                }
+                DeliveryPartition partition = snapshot.getPartitionedByWebhookMatchingAny(set);
+                assertThat(partition.webhookSenderTargets()).as("set %s", set).isNotNull();
+                assertThat(partition.webhookCount()).isEqualTo(webhook.size());
+                assertThat(partition.webhookLanguages()).isEqualTo(webhook.values().stream().map(DeliveryTarget::lang).collect(Collectors.toSet()));
+                for (int maxTargets : new int[]{1, 7, 250}) {
+                    assertBatchesCover(partition.webhookSenderTargets().batches(maxTargets), webhook, maxTargets);
+                }
+                assertThat(partition.webhook()).isEqualTo(webhook);
+                assertThat(partition.direct()).isEqualTo(direct);
+                for (long id : webhook.keySet())
+                    assertThat(partition.webhookTarget(id)).isEqualTo(webhook.get(id));
+            }
+        }
+    }
+
+    @Test
+    void filterSetsDifferingOnlyInIntensityShareOneSelection() {
+        DeliverySnapshot snapshot = randomSnapshot(1, 50);
+        for (SeismicIntensity warning : SeismicIntensity.values()) {
+            for (SeismicIntensity forecast : SeismicIntensity.values()) {
+                snapshot.getPartitionedByWebhookMatchingAny(EEWFilterClassifier.classifyDmdataCancellation(
+                        new net.teamfruit.eewbot.entity.dmdata.DmdataEEWUpdate.DeliveryHistory(warning, forecast)));
+            }
+        }
+        assertThat(snapshot.preSerializedSelections()).isEqualTo(1);
+        // A set is keyed by its filters in order: the single filters are selections of their own.
+        snapshot.getPartitionedByWebhook(EEWFilterClassifier.classifyEEW(true, false, SeismicIntensity.ONE));
+        assertThat(snapshot.preSerializedSelections()).isEqualTo(2);
+    }
+
+    @Test
+    void filterSetsTooLargeFallBackToTheGenericEncoder() {
+        DeliverySnapshot snapshot = randomSnapshot(1, 50);
+        List<ChannelFilter> set = new ArrayList<>();
+        for (int i = 0; i <= WebhookTargetsIndex.MAX_FILTERS_PER_SET; i++)
+            set.add(ChannelFilter.builder().intensity(SeismicIntensity.values()[i]).eewAlert(i % 2 == 0).build());
+        DeliveryPartition partition = snapshot.getPartitionedByWebhookMatchingAny(set);
+        assertThat(partition.webhookSenderTargets()).isNull();
+        assertThat(snapshot.preSerializedSelections()).isZero();
+        Map<Long, DeliveryTarget> union = new HashMap<>();
+        for (ChannelFilter filter : set)
+            union.putAll(snapshot.getPartitionedByWebhook(filter).webhook());
+        assertThat(partition.webhook()).isEqualTo(union);
+    }
+
     @Test
     void genericTargetsBatchTheGivenChannels() {
         DeliverySnapshot snapshot = randomSnapshot(3, 300);

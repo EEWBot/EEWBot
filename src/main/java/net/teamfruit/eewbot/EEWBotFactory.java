@@ -94,7 +94,7 @@ public class EEWBotFactory {
             DestinationBackend selectedBackend = openDestinationBackend(config.getDatabase(),
                     EEWBot.DATA_DIRECTORY != null ? Paths.get(EEWBot.DATA_DIRECTORY) : null);
             DestinationRegistries registries = initializeDestinationRegistries(
-                    selectedBackend, snapshotReloadExecutor, scheduledExecutor, EEWFilterClassifier.deliveryFilters());
+                    selectedBackend, snapshotReloadExecutor, scheduledExecutor, EEWFilterClassifier.deliveryFilterSets());
             backend = registries.backend();
             SnapshotDeliveryRegistry deliveryRegistry = registries.deliveryRegistry();
             revisionPoller = registries.revisionPoller();
@@ -232,20 +232,20 @@ public class EEWBotFactory {
     /**
      * Takes ownership of the backend; caller owns it after successful initialization.
      *
-     * @param warmUpFilters filters whose webhook-sender targets every snapshot pre-serializes from the start
+     * @param warmUpFilterSets filter sets whose webhook-sender targets every snapshot pre-serializes from the start
      */
     static DestinationRegistries initializeDestinationRegistries(
             DestinationBackend backend,
             ExecutorService snapshotReloadExecutor,
             ScheduledExecutorService scheduledExecutor,
-            Collection<ChannelFilter> warmUpFilters
+            Collection<List<ChannelFilter>> warmUpFilterSets
     ) {
         RevisionPoller poller = null;
         try {
             DestinationConfigSource source = backend.getConfigSource();
             SnapshotDeliveryRegistry delivery = new SnapshotDeliveryRegistry(source, snapshotReloadExecutor);
             // Registered before the first load, so the snapshot that goes live is already warm.
-            delivery.warmUpFilters(warmUpFilters);
+            delivery.warmUpFilterSets(warmUpFilterSets);
             delivery.initializeSnapshot();
             poller = backend instanceof RemoteDestinationBackend remote
                     ? new RevisionPoller(delivery, source, remote.getPollScheduler(), remote.getPollIntervalMillis(), true)

@@ -5,6 +5,7 @@ import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 import net.teamfruit.eewbot.registry.destination.model.ChannelWebhook;
 
 import java.util.*;
+import java.util.function.Predicate;
 
 /**
  * Immutable snapshot of all delivery channels for zero-DB-access delivery path.
@@ -107,7 +108,15 @@ public final class DeliverySnapshot {
      * Pre-serialize the webhook-sender targets of the given filters now rather than on their first delivery.
      */
     public void warmUp(Collection<ChannelFilter> filters) {
-        this.webhookTargetsIndex.warmUp(filters);
+        warmUpFilterSets(filters.stream().map(List::of).toList());
+    }
+
+    /**
+     * Pre-serialize the webhook-sender targets of the given filter sets (see
+     * {@link #getPartitionedByWebhookMatchingAny(List)}) now rather than on their first delivery.
+     */
+    public void warmUpFilterSets(Collection<List<ChannelFilter>> filterSets) {
+        this.webhookTargetsIndex.warmUp(filterSets);
     }
 
     int preSerializedSelections() {
@@ -132,13 +141,35 @@ public final class DeliverySnapshot {
      * memoized per filter (see {@link WebhookTargetsIndex}).
      */
     public DeliveryPartition getPartitionedByWebhook(ChannelFilter filter) {
-        Map<Long, DeliveryTarget> direct = select(this.directChannels, this.directTargets, filter);
-        WebhookSenderTargets webhookSenderTargets = this.webhookTargetsIndex.lookup(filter);
+        if (filter == null) {
+            return new DeliveryPartition(select(this.webhookChannels, this.webhookTargets, channel -> true),
+                    select(this.directChannels, this.directTargets, channel -> true));
+        }
+        return getPartitionedByWebhookMatchingAny(List.of(filter));
+    }
+
+    /**
+     * Get the channels matching any of the filters, partitioned by webhook presence, from this one snapshot.
+     * Each channel appears once. The partition carries pre-serialized webhook-sender targets for the set as a whole
+     * (see {@link WebhookTargetsIndex}), so a delivery matching several filters, such as an EEW cancellation, is as
+     * fast as one with a single filter.
+     */
+    public DeliveryPartition getPartitionedByWebhookMatchingAny(List<ChannelFilter> filters) {
+        List<ChannelFilter> fixed = List.copyOf(filters);
+        Predicate<DeliveryChannel> matchesAny = channel -> {
+            for (ChannelFilter filter : fixed) {
+                if (filter.test(channel))
+                    return true;
+            }
+            return false;
+        };
+        Map<Long, DeliveryTarget> direct = select(this.directChannels, this.directTargets, matchesAny);
+        WebhookSenderTargets webhookSenderTargets = this.webhookTargetsIndex.lookup(fixed);
         if (webhookSenderTargets == null) {
-            return new DeliveryPartition(select(this.webhookChannels, this.webhookTargets, filter), direct);
+            return new DeliveryPartition(select(this.webhookChannels, this.webhookTargets, matchesAny), direct);
         }
         // The webhook map is only needed if delivery falls back from webhook-sender; build it then.
-        return new DeliveryPartition(() -> select(this.webhookChannels, this.webhookTargets, filter), direct,
+        return new DeliveryPartition(() -> select(this.webhookChannels, this.webhookTargets, matchesAny), direct,
                 webhookSenderTargets, this::webhookTarget);
     }
 
@@ -151,13 +182,13 @@ public final class DeliverySnapshot {
         return channel != null && channel.webhook() != null ? channel.toDeliveryTarget(targetId) : null;
     }
 
-    private static Map<Long, DeliveryTarget> select(DeliveryChannel[] channels, DeliveryTarget[] targets, ChannelFilter filter) {
+    private static Map<Long, DeliveryTarget> select(DeliveryChannel[] channels, DeliveryTarget[] targets, Predicate<DeliveryChannel> matches) {
         if (channels.length == 0) {
             return Map.of();
         }
         Map<Long, DeliveryTarget> selected = new HashMap<>(capacityFor(channels.length));
         for (int i = 0; i < channels.length; i++) {
-            if (filter == null || filter.test(channels[i])) {
+            if (matches.test(channels[i])) {
                 DeliveryTarget target = targets[i];
                 selected.put(target.targetId(), target);
             }

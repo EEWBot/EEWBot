@@ -17,24 +17,27 @@ public final class EEWFilterClassifier {
     }
 
     /**
-     * One filter for every channel selection the classifiers below can produce, so delivery can pre-serialize
-     * their targets at startup and the first event after a deploy does not pay for it. The intensity threshold
-     * does not change the selection, so any value stands for all of them.
+     * One filter set for every channel selection the classifiers below can produce: a single filter, or the filters
+     * of a cancellation delivered to channels matching any of them. Delivery pre-serializes their targets at startup,
+     * so the first event after a deploy does not pay for it. The intensity threshold does not change the selection,
+     * so any value stands for all of them.
      * <p>
      * Add a new classifier's filters here too; EEWFilterClassifierTest fails for a classifier left out.
      */
-    public static List<ChannelFilter> deliveryFilters() {
-        List<ChannelFilter> filters = new ArrayList<>();
+    public static List<List<ChannelFilter>> deliveryFilterSets() {
+        List<List<ChannelFilter>> sets = new ArrayList<>();
         for (boolean isWarning : new boolean[]{true, false}) {
             for (boolean isImportant : new boolean[]{true, false}) {
-                filters.add(classifyEEW(isWarning, isImportant, SeismicIntensity.ONE));
+                sets.add(List.of(classifyEEW(isWarning, isImportant, SeismicIntensity.ONE)));
             }
         }
-        filters.addAll(classifyDmdataCancellation(DeliveryHistory.EMPTY));
-        filters.add(classifyQuakeInfo(SeismicIntensity.ONE));
-        filters.add(classifyQuakeInfo(null));
-        filters.add(classifyTsunami());
-        return List.copyOf(filters);
+        // EEW cancellations: lost history, and a history with both a warning and a forecast.
+        sets.add(classifyDmdataCancellation(DeliveryHistory.EMPTY));
+        sets.add(classifyDmdataCancellation(new DeliveryHistory(SeismicIntensity.ONE, SeismicIntensity.ONE)));
+        sets.add(List.of(classifyQuakeInfo(SeismicIntensity.ONE)));
+        sets.add(List.of(classifyQuakeInfo(null)));
+        sets.add(List.of(classifyTsunami()));
+        return List.copyOf(sets);
     }
 
     public static ChannelFilter classifyEEW(boolean isWarning, boolean isImportant, SeismicIntensity maxIntensity) {
