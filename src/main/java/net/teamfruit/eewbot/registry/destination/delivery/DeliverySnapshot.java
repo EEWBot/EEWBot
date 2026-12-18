@@ -170,16 +170,16 @@ public final class DeliverySnapshot {
         }
         // The webhook map is only needed if delivery falls back from webhook-sender; build it then.
         return new DeliveryPartition(() -> select(this.webhookChannels, this.webhookTargets, matchesAny), direct,
-                webhookSenderTargets, this::webhookTarget);
+                webhookSenderTargets, targetId -> webhookTarget(targetId, matchesAny));
     }
 
     /**
-     * The target of a webhook channel by ID, for IDs of this snapshot's pre-serialized batches: they were selected
-     * by the partition's filter when the batches were built, so the filter is not evaluated again.
+     * The target of a webhook channel by ID, if the partition's filters select it: the same answer as the
+     * partition's webhook map, whether or not that map has been built. One hash lookup and one filter test.
      */
-    private DeliveryTarget webhookTarget(long targetId) {
+    private DeliveryTarget webhookTarget(long targetId, Predicate<DeliveryChannel> matches) {
         DeliveryChannel channel = this.byTargetId.get(targetId);
-        return channel != null && channel.webhook() != null ? channel.toDeliveryTarget(targetId) : null;
+        return channel != null && channel.webhook() != null && matches.test(channel) ? channel.toDeliveryTarget(targetId) : null;
     }
 
     private static Map<Long, DeliveryTarget> select(DeliveryChannel[] channels, DeliveryTarget[] targets, Predicate<DeliveryChannel> matches) {

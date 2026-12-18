@@ -246,6 +246,30 @@ class WebhookTargetsIndexTest {
         assertThat(partition.webhookTarget(-1L)).isNull();
     }
 
+    /**
+     * A lookup by ID gives the same answer before and after the webhook map is built, for every ID of the snapshot:
+     * IDs the filters do not select (other kinds, below the intensity threshold, direct channels) are {@code null}.
+     */
+    @Test
+    void webhookTargetAppliesTheFiltersBeforeAndAfterTheMapIsBuilt() {
+        DeliverySnapshot snapshot = randomSnapshot(7, 300);
+        List<List<ChannelFilter>> sets = new ArrayList<>(filters().stream().map(List::of).toList());
+        sets.add(EEWFilterClassifier.classifyDmdataCancellation(
+                new net.teamfruit.eewbot.entity.dmdata.DmdataEEWUpdate.DeliveryHistory(SeismicIntensity.FIVE_MINUS, SeismicIntensity.THREE)));
+        for (List<ChannelFilter> set : sets) {
+            DeliveryPartition partition = snapshot.getPartitionedByWebhookMatchingAny(set);
+            assertThat(partition.webhookSenderTargets()).isNotNull();
+            List<DeliveryTarget> before = new ArrayList<>();
+            for (long id = -1; id <= snapshot.size(); id++)
+                before.add(partition.webhookTarget(id));
+            Map<Long, DeliveryTarget> webhook = partition.webhook();
+            for (long id = -1; id <= snapshot.size(); id++) {
+                assertThat(before.get((int) id + 1)).as("set %s, id %d", set, id)
+                        .isEqualTo(partition.webhookTarget(id)).isEqualTo(webhook.get(id));
+            }
+        }
+    }
+
     @Test
     void indexRequiresChannelsSortedByMinimumIntensity() {
         DeliverySnapshot.DeliveryChannel strong = new DeliverySnapshot.DeliveryChannel(1L, 1L, null, null, true, false, false, false, false,

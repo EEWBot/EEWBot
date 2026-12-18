@@ -38,7 +38,8 @@ public final class DeliveryPartition {
      * @param webhook              builds the webhook targets on first use; must select exactly the targets of
      *                             {@code webhookSenderTargets}
      * @param webhookSenderTargets the same targets pre-serialized for webhook-sender
-     * @param webhookTargetLookup  finds one target of {@code webhookSenderTargets} by ID, without building the map
+     * @param webhookTargetLookup  finds one target by ID without building the map; must return {@code null} for an
+     *                             ID the map would not contain, so the answer does not depend on whether it is built
      */
     DeliveryPartition(Supplier<Map<Long, DeliveryTarget>> webhook, Map<Long, DeliveryTarget> direct,
                       WebhookSenderTargets webhookSenderTargets, LongFunction<DeliveryTarget> webhookTargetLookup) {
@@ -67,9 +68,9 @@ public final class DeliveryPartition {
     }
 
     /**
-     * The webhook target with the given ID, for a target ID taken from {@link #webhookSenderTargets()} batches
-     * (or a key of {@link #webhook()}); {@code null} if there is none. Snapshot partitions look it up in the
-     * snapshot directly, so a fallback for a few failed batches does not build {@link #webhook()}.
+     * The webhook target with the given ID, as {@code webhook().get(targetId)} would return it: {@code null} for an ID
+     * this partition does not select. Snapshot partitions look it up in the snapshot directly, applying the filters
+     * to that one channel, so a fallback for a few failed batches does not build {@link #webhook()}.
      */
     public @Nullable DeliveryTarget webhookTarget(long targetId) {
         if (this.webhookTargetLookup != null && this.webhook == null)
