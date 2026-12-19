@@ -55,6 +55,7 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
     private volatile WebSocketConnection webSocket2;
 
     private final EewTelegramSequencer sequencer;
+    private final InFlightTelegramClaims<DmdataWSData> inFlightTelegrams;
 
     @FunctionalInterface
     public interface Listener {
@@ -74,6 +75,7 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
         this.reconnectScheduler = reconnectScheduler;
         this.wsBaseTest = wsBaseTest != null ? wsBaseTest : "";
         this.sequencer = new EewTelegramSequencer(ticker);
+        this.inFlightTelegrams = new InFlightTelegramClaims<>(this.sequencer::isCommittedTelegramId);
     }
 
     // Ordering, duplicate suppression and numbering live in the sequencer; the listener only
@@ -528,17 +530,7 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
                             break;
                         case DATA:
                             DmdataWSData wsData = Codecs.GSON.fromJson(json, DmdataWSData.class);
-                            // Claim the ID before decoding so the copy from the other socket is not decoded
-                            // in parallel. processEEW still deduplicates atomically (e.g. blank IDs).
-                            if (!DmdataGateway.this.sequencer.tryClaimTelegramId(wsData.getId())) {
-                                Log.logger.debug("DMDATA WebSocket {}: duplicate telegram ID: {}", WebSocketConnection.this.connectionName, wsData.getId());
-                                break;
-                            }
-                            try {
-                                handleData(wsData);
-                            } finally {
-                                DmdataGateway.this.sequencer.releaseTelegramId(wsData.getId());
-                            }
+                            receiveData(wsData);
                             break;
                         case ERROR:
                             DmdataWSError wsError = Codecs.GSON.fromJson(json, DmdataWSError.class);
@@ -565,6 +557,38 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
                 if (type == null || !type.isJsonPrimitive() || !type.getAsJsonPrimitive().isString())
                     return null;
                 return DmdataWSMessage.Type.fromWire(type.getAsString());
+            }
+
+            /**
+             * Claims the ID before decoding so the copy from the other socket is not decoded in parallel;
+             * that copy is parked and taken over here if this one ends without committing.
+             * processEEW still deduplicates atomically (e.g. blank IDs).
+             */
+            private void receiveData(DmdataWSData wsData) throws IOException {
+                if (!DmdataGateway.this.inFlightTelegrams.tryClaim(wsData.getId(), wsData)) {
+                    Log.logger.debug("DMDATA WebSocket {}: duplicate telegram ID: {}", WebSocketConnection.this.connectionName, wsData.getId());
+                    return;
+                }
+                try {
+                    handleData(wsData);
+                } finally {
+                    // Runs on failure too, so the other socket's copy survives this one's failure.
+                    DmdataWSData parked = DmdataGateway.this.inFlightTelegrams.release(wsData.getId());
+                    if (parked != null)
+                        takeOver(parked);
+                }
+            }
+
+            private void takeOver(DmdataWSData parked) {
+                Log.logger.info("DMDATA WebSocket {}: taking over uncommitted telegram from the other connection: {}",
+                        WebSocketConnection.this.connectionName, parked.getId());
+                try {
+                    receiveData(parked);
+                } catch (IOException | RuntimeException e) {
+                    // The original frame text is not kept; the message carries the ID and type.
+                    Log.logger.error("DMDATA WebSocket {}: failed to process taken-over telegram: {}",
+                            WebSocketConnection.this.connectionName, parked.getId(), e);
+                }
             }
 
             private void handleData(DmdataWSData wsData) throws IOException {

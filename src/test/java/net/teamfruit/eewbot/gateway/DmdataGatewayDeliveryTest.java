@@ -325,6 +325,30 @@ class DmdataGatewayDeliveryTest {
     }
 
     @Test
+    void parkedCopyIsTakenOverWhenTheFirstCopyFailsToEnqueue() throws IOException {
+        String xml = fixture("forecast_normal.xml");
+        // Socket 2's copy arrives while socket 1 holds the ID, then socket 1's enqueue fails.
+        doAnswer(invocation -> {
+            receive(this.socket2, "handover-id", xml);
+            throw new RejectedExecutionException("test rejection");
+        }).doAnswer(invocation -> {
+            invocation.getArgument(0, Runnable.class).run();
+            return CompletableFuture.completedFuture(null);
+        }).when(this.messageExecutor).submit(any(Runnable.class));
+
+        receive(this.socket1, "handover-id", xml);
+
+        assertThat(this.updates).hasSize(1);
+        assertThat(this.deliveries).hasSize(1);
+        verify(this.messageExecutor, times(2)).submit(any(Runnable.class));
+        verify(this.externalWebhookService).sendExternalWebhook(any(EEW.class));
+
+        // Committed by the taken-over copy: a later retransmission is not decoded.
+        receive(this.socket2, "handover-id", "invalid-base64", "gzip");
+        assertThat(this.updates).hasSize(1);
+    }
+
+    @Test
     void testTelegramReleasesItsIdClaim() throws IOException {
         String xml = fixture("forecast_normal.xml");
         String message = Codecs.GSON.toJson(Map.of("type", "data", "version", "2.0", "id", "test-then-real",
