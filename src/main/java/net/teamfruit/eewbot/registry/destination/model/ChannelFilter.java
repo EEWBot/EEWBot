@@ -3,34 +3,82 @@ package net.teamfruit.eewbot.registry.destination.model;
 import net.teamfruit.eewbot.entity.SeismicIntensity;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliverySnapshot;
 
+import java.util.Arrays;
 import java.util.Objects;
 
-public class ChannelFilter {
+/**
+ * Immutable set of delivery criteria. Delivery keeps filters around (lazily built fallback targets, warm-up
+ * registration), so a filter must never change once built: {@link Builder#build()} returns a new instance each time.
+ */
+public final class ChannelFilter {
 
-    private Boolean hasGuild;
-    private boolean hasGuildPresent;
-    private long guildId;
-    private boolean guildIdPresent;
-    private long channelId;
-    private boolean channelIdPresent;
-    private Long threadId;
-    private boolean threadIdPresent;
-    private Boolean isThread;
-    private boolean isThreadPresent;
-    private boolean eewAlert;
-    private boolean eewAlertPresent;
-    private boolean eewPrediction;
-    private boolean eewPredictionPresent;
-    private boolean eewDecimation;
-    private boolean eewDecimationPresent;
-    private boolean quakeInfo;
-    private boolean quakeInfoPresent;
-    private boolean tsunami;
-    private boolean tsunamiPresent;
-    private SeismicIntensity intensity;
-    private boolean intensityPresent;
-    private long webhookId;
-    private boolean webhookIdPresent;
+    private final Boolean hasGuild;
+    private final boolean hasGuildPresent;
+    private final long guildId;
+    private final boolean guildIdPresent;
+    private final long channelId;
+    private final boolean channelIdPresent;
+    private final Long threadId;
+    private final boolean threadIdPresent;
+    private final Boolean isThread;
+    private final boolean isThreadPresent;
+    private final boolean eewAlert;
+    private final boolean eewAlertPresent;
+    private final boolean eewPrediction;
+    private final boolean eewPredictionPresent;
+    private final boolean eewDecimation;
+    private final boolean eewDecimationPresent;
+    private final boolean quakeInfo;
+    private final boolean quakeInfoPresent;
+    private final boolean tsunami;
+    private final boolean tsunamiPresent;
+    private final SeismicIntensity intensity;
+    private final boolean intensityPresent;
+    private final long webhookId;
+    private final boolean webhookIdPresent;
+    /**
+     * Derived from the fields above when the filter is built; the filter is immutable, so it never goes stale.
+     */
+    private final SelectionKey selectionKey;
+
+    private ChannelFilter(Builder builder) {
+        this.hasGuild = builder.hasGuild;
+        this.hasGuildPresent = builder.hasGuildPresent;
+        this.guildId = builder.guildId;
+        this.guildIdPresent = builder.guildIdPresent;
+        this.channelId = builder.channelId;
+        this.channelIdPresent = builder.channelIdPresent;
+        this.threadId = builder.threadId;
+        this.threadIdPresent = builder.threadIdPresent;
+        this.isThread = builder.isThread;
+        this.isThreadPresent = builder.isThreadPresent;
+        this.eewAlert = builder.eewAlert;
+        this.eewAlertPresent = builder.eewAlertPresent;
+        this.eewPrediction = builder.eewPrediction;
+        this.eewPredictionPresent = builder.eewPredictionPresent;
+        this.eewDecimation = builder.eewDecimation;
+        this.eewDecimationPresent = builder.eewDecimationPresent;
+        this.quakeInfo = builder.quakeInfo;
+        this.quakeInfoPresent = builder.quakeInfoPresent;
+        this.tsunami = builder.tsunami;
+        this.tsunamiPresent = builder.tsunamiPresent;
+        this.intensity = builder.intensity;
+        this.intensityPresent = builder.intensityPresent;
+        this.webhookId = builder.webhookId;
+        this.webhookIdPresent = builder.webhookIdPresent;
+        this.selectionKey = new SelectionKey(new Object[]{
+                this.hasGuildPresent, this.hasGuild,
+                this.guildIdPresent, this.guildId,
+                this.channelIdPresent, this.channelId,
+                this.threadIdPresent, this.threadId,
+                this.isThreadPresent, this.isThread,
+                this.eewAlertPresent, this.eewAlert,
+                this.eewPredictionPresent, this.eewPrediction,
+                this.eewDecimationPresent, this.eewDecimation,
+                this.quakeInfoPresent, this.quakeInfo,
+                this.tsunamiPresent, this.tsunami,
+                this.webhookIdPresent, this.webhookId});
+    }
 
     public boolean isHasGuildPresent() {
         return this.hasGuildPresent;
@@ -160,6 +208,15 @@ public class ChannelFilter {
     }
 
     public boolean test(DeliverySnapshot.DeliveryChannel channel) {
+        return testIgnoringIntensity(channel) && testIntensity(channel.minIntensity());
+    }
+
+    /**
+     * Whether the channel passes every criterion but the intensity threshold.
+     * {@link #test(DeliverySnapshot.DeliveryChannel)} is exactly this and {@link #testIntensity(SeismicIntensity)};
+     * the delivery snapshot relies on that to index channels by {@link #selectionKey()} and minimum intensity.
+     */
+    public boolean testIgnoringIntensity(DeliverySnapshot.DeliveryChannel channel) {
         if (this.hasGuildPresent && this.hasGuild != null && channel.isGuild() != this.hasGuild)
             return false;
         if (this.guildIdPresent && (channel.guildId() == null || channel.guildId() != this.guildId))
@@ -188,16 +245,59 @@ public class ChannelFilter {
             return false;
         if (this.tsunamiPresent && channel.tsunami() != this.tsunami)
             return false;
-        if (this.intensityPresent) {
-            SeismicIntensity minIntensity = channel.minIntensity();
-            if (minIntensity == null || minIntensity.getCode() > this.intensity.getCode())
-                return false;
-        }
         if (this.webhookIdPresent) {
             if (channel.webhook() == null || channel.webhook().id() != this.webhookId)
                 return false;
         }
         return true;
+    }
+
+    /**
+     * Whether a channel with the given minimum intensity passes the intensity threshold.
+     */
+    public boolean testIntensity(SeismicIntensity minIntensity) {
+        return !this.intensityPresent || minIntensity != null && minIntensity.getCode() <= this.intensity.getCode();
+    }
+
+    /**
+     * Every criterion but the intensity threshold, as a value with equals/hashCode: two filters with equal keys
+     * pass exactly the same channels in {@link #testIgnoringIntensity(DeliverySnapshot.DeliveryChannel)}.
+     * A new criterion must be added to it in the constructor too (ChannelFilterTest checks that every field is).
+     * <p>
+     * Computed once when the filter is built, with its hash code, so looking up a delivery's memoized selection
+     * allocates nothing and hashes a few ints.
+     */
+    public SelectionKey selectionKey() {
+        return this.selectionKey;
+    }
+
+    /**
+     * The value of {@link #selectionKey()}: the criteria in a fixed order, compared element by element, with the
+     * hash code computed once.
+     */
+    public static final class SelectionKey {
+        private final Object[] values;
+        private final int hash;
+
+        private SelectionKey(Object[] values) {
+            this.values = values;
+            this.hash = Arrays.hashCode(values);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || o instanceof SelectionKey other && this.hash == other.hash && Arrays.equals(this.values, other.values);
+        }
+
+        @Override
+        public int hashCode() {
+            return this.hash;
+        }
+
+        @Override
+        public String toString() {
+            return Arrays.toString(this.values);
+        }
     }
 
     public static ChannelFilter.Builder builder() {
@@ -206,82 +306,108 @@ public class ChannelFilter {
 
     public static class Builder {
 
-        private final ChannelFilter filter = new ChannelFilter();
+        private Boolean hasGuild;
+        private boolean hasGuildPresent;
+        private long guildId;
+        private boolean guildIdPresent;
+        private long channelId;
+        private boolean channelIdPresent;
+        private Long threadId;
+        private boolean threadIdPresent;
+        private Boolean isThread;
+        private boolean isThreadPresent;
+        private boolean eewAlert;
+        private boolean eewAlertPresent;
+        private boolean eewPrediction;
+        private boolean eewPredictionPresent;
+        private boolean eewDecimation;
+        private boolean eewDecimationPresent;
+        private boolean quakeInfo;
+        private boolean quakeInfoPresent;
+        private boolean tsunami;
+        private boolean tsunamiPresent;
+        private SeismicIntensity intensity;
+        private boolean intensityPresent;
+        private long webhookId;
+        private boolean webhookIdPresent;
 
         public Builder hasGuild(boolean hasGuild) {
-            this.filter.hasGuild = hasGuild;
-            this.filter.hasGuildPresent = true;
+            this.hasGuild = hasGuild;
+            this.hasGuildPresent = true;
             return this;
         }
 
         public Builder guildId(long guildId) {
-            this.filter.guildId = guildId;
-            this.filter.guildIdPresent = true;
+            this.guildId = guildId;
+            this.guildIdPresent = true;
             return this;
         }
 
         public Builder channelId(long channelId) {
-            this.filter.channelId = channelId;
-            this.filter.channelIdPresent = true;
+            this.channelId = channelId;
+            this.channelIdPresent = true;
             return this;
         }
 
         public Builder threadId(Long threadId) {
-            this.filter.threadId = threadId;
-            this.filter.threadIdPresent = true;
+            this.threadId = threadId;
+            this.threadIdPresent = true;
             return this;
         }
 
         public Builder isThread(boolean isThread) {
-            this.filter.isThread = isThread;
-            this.filter.isThreadPresent = true;
+            this.isThread = isThread;
+            this.isThreadPresent = true;
             return this;
         }
 
         public Builder eewAlert(boolean eewAlert) {
-            this.filter.eewAlert = eewAlert;
-            this.filter.eewAlertPresent = true;
+            this.eewAlert = eewAlert;
+            this.eewAlertPresent = true;
             return this;
         }
 
         public Builder eewPrediction(boolean eewPrediction) {
-            this.filter.eewPrediction = eewPrediction;
-            this.filter.eewPredictionPresent = true;
+            this.eewPrediction = eewPrediction;
+            this.eewPredictionPresent = true;
             return this;
         }
 
         public Builder eewDecimation(boolean eewDecimation) {
-            this.filter.eewDecimation = eewDecimation;
-            this.filter.eewDecimationPresent = true;
+            this.eewDecimation = eewDecimation;
+            this.eewDecimationPresent = true;
             return this;
         }
 
         public Builder quakeInfo(boolean quakeInfo) {
-            this.filter.quakeInfo = quakeInfo;
-            this.filter.quakeInfoPresent = true;
+            this.quakeInfo = quakeInfo;
+            this.quakeInfoPresent = true;
             return this;
         }
 
         public Builder tsunami(boolean tsunami) {
-            this.filter.tsunami = tsunami;
-            this.filter.tsunamiPresent = true;
+            this.tsunami = tsunami;
+            this.tsunamiPresent = true;
             return this;
         }
 
         public Builder intensity(SeismicIntensity minIntensity) {
-            this.filter.intensity = minIntensity;
-            this.filter.intensityPresent = true;
+            this.intensity = minIntensity;
+            this.intensityPresent = true;
             return this;
         }
 
         public Builder webhookId(long webhookId) {
-            this.filter.webhookId = webhookId;
-            this.filter.webhookIdPresent = true;
+            this.webhookId = webhookId;
+            this.webhookIdPresent = true;
             return this;
         }
 
+        /**
+         * A new filter with the criteria set so far; later changes to this builder do not affect it.
+         */
         public ChannelFilter build() {
-            return this.filter;
+            return new ChannelFilter(this);
         }
     }
 

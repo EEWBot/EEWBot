@@ -1,11 +1,15 @@
 package net.teamfruit.eewbot.registry.destination.delivery;
 
+import net.teamfruit.eewbot.EEWFilterClassifier;
 import net.teamfruit.eewbot.entity.SeismicIntensity;
+import net.teamfruit.eewbot.entity.dmdata.DmdataEEWUpdate;
+import net.teamfruit.eewbot.registry.destination.model.ChannelWebhook;
 import net.teamfruit.eewbot.registry.destination.DestinationConfigSource;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 import org.junit.jupiter.api.*;
 
 import java.util.List;
+import java.util.Map;
 import java.util.ArrayDeque;
 import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
@@ -34,6 +38,48 @@ class SnapshotDeliveryRegistryTest {
         }
 
         verifyNoInteractions(source);
+    }
+
+    /**
+     * An EEW cancellation matching two filters is delivered from the pre-serialized targets of the set, warmed at
+     * startup, like a delivery with one filter: no map of webhook channels is built.
+     */
+    @Test
+    void twoFilterCancellationUsesThePreSerializedTargets() {
+        ChannelWebhook webhook = ChannelWebhook.of(1000L, "tok");
+        DeliverySnapshot snapshot = new DeliverySnapshot(1, List.of(
+                // alert only, prediction only, both, and neither
+                new DeliverySnapshot.DeliveryChannel(1, 1, null, null, true, false, false, false, false, SeismicIntensity.FIVE_MINUS, "ja_jp", webhook),
+                new DeliverySnapshot.DeliveryChannel(2, 2, null, null, false, true, false, false, false, SeismicIntensity.ONE, "en_us", webhook),
+                new DeliverySnapshot.DeliveryChannel(3, 3, null, null, true, true, false, false, false, SeismicIntensity.SEVEN, "ja_jp", webhook),
+                new DeliverySnapshot.DeliveryChannel(4, 4, null, null, false, false, true, true, true, SeismicIntensity.ONE, "ja_jp", webhook),
+                new DeliverySnapshot.DeliveryChannel(5, 5, null, null, true, false, false, false, false, SeismicIntensity.ONE, "ja_jp", null)));
+        DestinationConfigSource source = mock(DestinationConfigSource.class);
+        when(source.loadSnapshot()).thenReturn(snapshot);
+        SnapshotDeliveryRegistry registry = new SnapshotDeliveryRegistry(source, this.reloadExecutor);
+        registry.warmUpFilterSets(List.of(EEWFilterClassifier.classifyDmdataCancellation(
+                new DmdataEEWUpdate.DeliveryHistory(SeismicIntensity.ONE, SeismicIntensity.ONE))));
+        registry.initializeSnapshot();
+        int warmed = registry.getSnapshot().preSerializedSelections();
+
+        List<ChannelFilter> cancellation = EEWFilterClassifier.classifyDmdataCancellation(
+                new DmdataEEWUpdate.DeliveryHistory(SeismicIntensity.FIVE_MINUS, SeismicIntensity.THREE));
+        assertThat(cancellation).hasSize(2);
+        DeliveryPartition partition = registry.getDeliveryChannelsMatchingAny(cancellation);
+
+        assertThat(registry.getSnapshot().preSerializedSelections()).isEqualTo(warmed);
+        assertThat(partition.webhookSenderTargets()).isNotNull();
+        List<Long> ids = new java.util.ArrayList<>();
+        for (WebhookSenderBatch batch : partition.webhookSenderTargets().batches(250)) {
+            for (int i = 0; i < batch.targetCount(); i++)
+                ids.add(batch.targetId(i));
+        }
+        Map<Long, DeliveryTarget> expected = new java.util.HashMap<>();
+        for (ChannelFilter filter : cancellation)
+            expected.putAll(snapshot.getPartitionedByWebhook(filter).webhook());
+        assertThat(expected).containsOnlyKeys(1L, 2L);
+        assertThat(ids).containsExactlyInAnyOrderElementsOf(expected.keySet());
+        assertThat(partition.direct()).containsOnlyKeys(5L);
     }
 
     @Test
@@ -205,6 +251,44 @@ class SnapshotDeliveryRegistryTest {
     @Nested
     @DisplayName("requestReload()")
     class ReloadTests {
+
+        @Test
+        @DisplayName("filters registered before initialization are warm in the first snapshot")
+        void warmUpFiltersBeforeInitialization() {
+            TestSnapshotLoader loader = new TestSnapshotLoader(() -> new DeliverySnapshot(1L, List.of(simpleDc(1))));
+            SnapshotDeliveryRegistry registry = new SnapshotDeliveryRegistry(new FakeDestinationConfigSource(loader, () -> 1L), reloadExecutor);
+            registry.warmUpFilters(List.of(
+                    ChannelFilter.builder().tsunami(true).build(),
+                    ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.ONE).build()));
+            registry.initializeSnapshot();
+
+            assertThat(registry.getSnapshot().preSerializedSelections()).isEqualTo(2);
+            registry.getDeliveryChannels(ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.SEVEN).build());
+            assertThat(registry.getSnapshot().preSerializedSelections()).isEqualTo(2);
+        }
+
+        @Test
+        @DisplayName("a reloaded snapshot pre-serializes the targets of filters already delivered")
+        void reloadWarmsUpDeliveredFilters() throws Exception {
+            StubRevisionStore revisionStore = new StubRevisionStore(1L);
+            TestSnapshotLoader loader = new TestSnapshotLoader(() -> new DeliverySnapshot(revisionStore.getRevision(), List.of(simpleDc(1))));
+            SnapshotDeliveryRegistry registry = new SnapshotDeliveryRegistry(new FakeDestinationConfigSource(loader, revisionStore::getRevision), reloadExecutor);
+            registry.initializeSnapshot();
+            registry.getDeliveryChannels(ChannelFilter.builder().tsunami(true).build());
+            registry.getDeliveryChannelsMatchingAny(List.of(
+                    ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.THREE).build(),
+                    ChannelFilter.builder().eewAlert(true).intensity(SeismicIntensity.FIVE_PLUS).build()));
+
+            revisionStore.setRevision(2L);
+            registry.requestReload();
+            long deadline = System.currentTimeMillis() + 5000;
+            while (registry.getSnapshot().getRevision() < 2L && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10);
+            }
+
+            assertThat(registry.getSnapshot().getRevision()).isEqualTo(2L);
+            assertThat(registry.getSnapshot().preSerializedSelections()).isEqualTo(2);
+        }
 
         @Test
         @DisplayName("should reload snapshot when revision changes")

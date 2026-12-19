@@ -11,7 +11,14 @@ import net.teamfruit.eewbot.registry.config.ConfigV2;
 import net.teamfruit.eewbot.registry.destination.DestinationAdminRegistry;
 import net.teamfruit.eewbot.registry.destination.DestinationCleanup;
 import net.teamfruit.eewbot.registry.destination.store.RegistryDestinationCleanup;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
+import net.teamfruit.eewbot.entity.SeismicIntensity;
+import net.teamfruit.eewbot.registry.destination.DestinationDeliveryRegistry;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliveryPartition;
+import net.teamfruit.eewbot.registry.destination.delivery.DeliverySnapshot;
+import net.teamfruit.eewbot.registry.destination.model.ChannelWebhook;
 import net.teamfruit.eewbot.registry.destination.delivery.DeliveryTarget;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 import org.junit.jupiter.api.AfterEach;
@@ -160,6 +167,78 @@ class EEWServiceWebhookSenderFallbackTest {
         verify(service).directSendMessagePassErrors(123L, messageSpec(PAGE_2));
     }
 
+    @Test
+    void webhookDeliveryBuildsOnlyItsLanguagesAndNoBotMessagesUntilAFallback() {
+        CountingEntity entity = new CountingEntity();
+        createService(FakeHttpClient.sendStatus(204, ""), "").sendMessage(ChannelFilter.builder().build(), entity);
+
+        assertThat(entity.webhookLangs).containsExactly("ja_jp");
+        assertThat(entity.messageLangs).isEmpty();
+    }
+
+    @Test
+    void botFallbackBuildsMessagesOncePerLanguage() throws Exception {
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(500, "failed").withAsyncStatuses(500);
+        DeliveryTarget first = new DeliveryTarget(1L, "ja_jp", WEBHOOK_URL);
+        DeliveryTarget second = new DeliveryTarget(2L, "ja_jp", "https://discord.com/api/webhooks/456/token");
+        EEWService service = spy(createService(httpClient,
+                filter -> new DeliveryPartition(Map.of(1L, first, 2L, second), Map.of())));
+        doReturn(Mono.empty()).when(service).directSendMessagePassErrors(anyLong(), any());
+        CountingEntity entity = new CountingEntity();
+
+        service.sendMessage(ChannelFilter.builder().build(), entity);
+
+        verify(service).directSendMessagePassErrors(eq(1L), any());
+        verify(service).directSendMessagePassErrors(eq(2L), any());
+        assertThat(entity.webhookLangs).containsExactly("ja_jp");
+        assertThat(entity.messageLangs).containsExactly("ja_jp");
+    }
+
+    @Test
+    void directDeliveryBuildsOnlyItsLanguagesAndNoWebhooks() {
+        EEWService service = spy(createService(FakeHttpClient.sendStatus(204, ""),
+                filter -> new DeliveryPartition(Map.of(), Map.of(
+                        1L, new DeliveryTarget(1L, "en_us", null),
+                        2L, new DeliveryTarget(2L, "en_us", null)))));
+        doReturn(Mono.empty()).when(service).directSendMessagePassErrors(anyLong(), any());
+        CountingEntity entity = new CountingEntity();
+
+        service.sendMessage(ChannelFilter.builder().build(), entity);
+
+        assertThat(entity.messageLangs).containsExactly("en_us");
+        assertThat(entity.webhookLangs).isEmpty();
+    }
+
+    private static class CountingEntity implements Entity {
+        private final List<String> messageLangs = new CopyOnWriteArrayList<>();
+        private final List<String> webhookLangs = new CopyOnWriteArrayList<>();
+
+        @Override
+        public List<PendingEmbed> createEmbeds(String lang, EmbedContext ctx, Supplier<IEmbedBuilder> factory) {
+            return List.of();
+        }
+
+        @Override
+        public List<MessageCreateSpec> createMessages(String lang, EmbedContext ctx) {
+            this.messageLangs.add(lang);
+            return List.of(messageSpec("fallback"));
+        }
+
+        @Override
+        public List<DiscordWebhook> createWebhooks(String lang, EmbedContext ctx) {
+            this.webhookLangs.add(lang);
+            return List.of(DiscordWebhook.builder().content("webhook").build());
+        }
+    }
+
+    private EEWService createService(FakeHttpClient httpClient, DestinationDeliveryRegistry registry) {
+        ConfigV2 config = new ConfigV2();
+        config.getWebhookSender().setAddress("http://webhook-sender.test");
+        I18n i18n = new I18n("ja_JP");
+        return new EEWService(null, registry, new RegistryDestinationCleanup(mock(DestinationAdminRegistry.class)),
+                "https://example.com/avatar.png", i18n, new EmbedContext(null, null, i18n), this.executor, httpClient, config);
+    }
+
     private EEWService createService(FakeHttpClient httpClient, String customHeader) {
         return createService(httpClient, customHeader, "http://webhook-sender.test");
     }
@@ -182,6 +261,205 @@ class EEWServiceWebhookSenderFallbackTest {
             verify(cleanup).webhooksUnavailable(Map.of(123L, new DeliveryTarget(123L, "ja_jp", WEBHOOK_URL)));
             verifyNoMoreInteractions(cleanup);
         } else verifyNoInteractions(cleanup);
+    }
+
+    @Test
+    void preSerializedSenderTargetsProduceTheSameRequestsAsTheGenericEncoder() throws Exception {
+        List<DeliverySnapshot.DeliveryChannel> channels = new ArrayList<>();
+        SeismicIntensity[] intensities = SeismicIntensity.values();
+        for (int i = 0; i < 40; i++) {
+            ChannelWebhook webhook = i % 5 == 0 ? null : ChannelWebhook.of(1000L + i, "tok" + i, i % 3 == 1 ? 9000L + i : null);
+            channels.add(new DeliverySnapshot.DeliveryChannel(i, i, null, null,
+                    i % 2 == 0, i % 3 != 0, i % 4 == 0, true, false,
+                    i % 11 == 0 ? null : intensities[i % intensities.length], i % 7 == 0 ? "en_us" : "ja_jp", webhook));
+        }
+        DeliverySnapshot snapshot = new DeliverySnapshot(1L, channels);
+        ChannelFilter filter = EEWFilterClassifier.classifyEEW(false, false, SeismicIntensity.FIVE_MINUS);
+        assertThat(snapshot.getPartitionedByWebhook(filter).webhookSenderTargets()).isNotNull();
+
+        FakeHttpClient fast = FakeHttpClient.sendStatus(204, "");
+        createService(fast, snapshot::getPartitionedByWebhook).sendMessage(filter, twoPageEntity());
+        FakeHttpClient generic = FakeHttpClient.sendStatus(204, "");
+        createService(generic, f -> {
+            DeliveryPartition partition = snapshot.getPartitionedByWebhook(f);
+            return new DeliveryPartition(partition.webhook(), partition.direct());
+        }).sendMessage(filter, twoPageEntity());
+
+        // One request per language and page; the two paths may order languages differently.
+        assertThat(fast.sentRequests).hasSize(4).hasSameSizeAs(generic.sentRequests);
+        List<JsonElement> fastBodies = new ArrayList<>();
+        List<JsonElement> genericBodies = new ArrayList<>();
+        for (int i = 0; i < fast.sentRequests.size(); i++) {
+            String fastBody = bodyOf(fast.sentRequests.get(i));
+            fastBodies.add(normalizeSenderBody(fastBody));
+            genericBodies.add(normalizeSenderBody(bodyOf(generic.sentRequests.get(i))));
+        }
+        assertThat(fastBodies.toString()).contains("thread_id=");
+        assertThat(fastBodies).containsExactlyInAnyOrderElementsOf(genericBodies);
+    }
+
+    @Test
+    void successfulWebhookSenderDeliveryNeverBuildsTheWebhookMap() {
+        List<DeliverySnapshot.DeliveryChannel> channels = new ArrayList<>();
+        for (int i = 0; i < 600; i++)
+            channels.add(new DeliverySnapshot.DeliveryChannel(i, i, null, null, true, false, false, false, false,
+                    SeismicIntensity.ONE, i % 2 == 0 ? "ja_jp" : "en_us", ChannelWebhook.of(1000L + i, "tok")));
+        DeliverySnapshot snapshot = new DeliverySnapshot(1L, channels);
+        List<DeliveryPartition> partitions = new ArrayList<>();
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(204, "");
+        createService(httpClient, filter -> {
+            DeliveryPartition partition = spy(snapshot.getPartitionedByWebhook(filter));
+            partitions.add(partition);
+            return partition;
+        }).sendMessage(EEWFilterClassifier.classifyEEW(true, true, SeismicIntensity.THREE), testEntity());
+
+        assertThat(httpClient.sentRequests).hasSize(4); // 2 languages x 300 targets, in batches of 250
+        verify(partitions.getFirst(), never()).webhook();
+    }
+
+    @Test
+    void webhookSenderTargetsAreSentInBatchesAndBatchesAcceptedBeforeAFailureDoNotFallBack() throws Exception {
+        Map<Long, DeliveryTarget> webhook = webhookTargets(EEWService.SENDER_TARGETS_PER_REQUEST * 2 + 10);
+        // Requests complete synchronously here, so batches go one after another: the second fails,
+        // which also stops the third from being sent.
+        FakeHttpClient httpClient = FakeHttpClient.sendStatuses(204, 500);
+        createService(httpClient, filter -> new DeliveryPartition(webhook, Map.of()))
+                .sendMessage(ChannelFilter.builder().build(), testEntity());
+
+        assertThat(httpClient.sentRequests).hasSize(2);
+        List<String> accepted = senderTargets(httpClient.sentRequests.get(0));
+        assertThat(accepted).hasSize(EEWService.SENDER_TARGETS_PER_REQUEST);
+        assertThat(senderTargets(httpClient.sentRequests.get(1))).hasSizeLessThanOrEqualTo(EEWService.SENDER_TARGETS_PER_REQUEST);
+
+        // Every channel but the accepted batch's is sent directly, once.
+        List<String> expectedDirect = webhook.values().stream().map(DeliveryTarget::webhookUrl)
+                .filter(url -> !accepted.contains(url)).toList();
+        assertThat(httpClient.asyncRequests.stream().map(r -> r.uri().toString()).toList())
+                .containsExactlyInAnyOrderElementsOf(expectedDirect);
+    }
+
+    @Test
+    void aFailedBatchFallsBackWithoutBuildingTheWebhookMap() throws Exception {
+        List<DeliverySnapshot.DeliveryChannel> channels = new ArrayList<>();
+        for (int i = 0; i < EEWService.SENDER_TARGETS_PER_REQUEST * 3; i++)
+            channels.add(new DeliverySnapshot.DeliveryChannel(i, i, null, null, true, false, false, false, false,
+                    SeismicIntensity.ONE, "ja_jp", ChannelWebhook.of(1000L + i, "tok")));
+        DeliverySnapshot snapshot = new DeliverySnapshot(1L, channels);
+        List<DeliveryPartition> partitions = new ArrayList<>();
+        // Synchronous: the first batch is accepted, the second fails, the third is then not sent.
+        FakeHttpClient httpClient = FakeHttpClient.sendStatuses(204, 500);
+        createService(httpClient, filter -> {
+            DeliveryPartition partition = spy(snapshot.getPartitionedByWebhook(filter));
+            partitions.add(partition);
+            return partition;
+        }).sendMessage(EEWFilterClassifier.classifyEEW(true, true, SeismicIntensity.THREE), testEntity());
+
+        verify(partitions.getFirst(), never()).webhook();
+        List<String> accepted = senderTargets(httpClient.sentRequests.getFirst());
+        List<String> expectedDirect = channels.stream().map(c -> c.webhook().getUrl()).filter(url -> !accepted.contains(url)).toList();
+        assertThat(httpClient.asyncRequests.stream().map(r -> r.uri().toString()).toList())
+                .containsExactlyInAnyOrderElementsOf(expectedDirect);
+    }
+
+    @Test
+    void webhookSenderRequestsAreLimitedToTheConcurrencyBound() throws Exception {
+        int batches = 20;
+        Map<Long, DeliveryTarget> webhook = webhookTargets(EEWService.SENDER_TARGETS_PER_REQUEST * batches);
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(204, "").withSenderDelay(20);
+        createService(httpClient, filter -> new DeliveryPartition(webhook, Map.of()))
+                .sendMessage(ChannelFilter.builder().build(), testEntity());
+
+        assertThat(httpClient.sentRequests).hasSize(batches);
+        assertThat(httpClient.maxSenderInFlight).hasValue(EEWService.SENDER_MAX_CONCURRENT_REQUESTS);
+        List<String> sent = new ArrayList<>();
+        for (HttpRequest request : httpClient.sentRequests)
+            sent.addAll(senderTargets(request));
+        assertThat(sent).containsExactlyInAnyOrderElementsOf(webhook.values().stream().map(DeliveryTarget::webhookUrl).toList());
+        assertThat(httpClient.asyncRequests).isEmpty();
+    }
+
+    @Test
+    void aFailingWebhookSenderStopsFurtherBatchesAndEveryChannelFallsBackOnce() {
+        int batches = 20;
+        Map<Long, DeliveryTarget> webhook = webhookTargets(EEWService.SENDER_TARGETS_PER_REQUEST * batches);
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(500, "failed").withSenderDelay(20);
+        createService(httpClient, filter -> new DeliveryPartition(webhook, Map.of()))
+                .sendMessage(ChannelFilter.builder().build(), testEntity());
+
+        // Only the first wave reaches the failing sender; nothing waits behind it.
+        assertThat(httpClient.sentRequests).hasSize(EEWService.SENDER_MAX_CONCURRENT_REQUESTS);
+        assertThat(httpClient.asyncRequests.stream().map(r -> r.uri().toString()).toList())
+                .containsExactlyInAnyOrderElementsOf(webhook.values().stream().map(DeliveryTarget::webhookUrl).toList());
+    }
+
+    @Test
+    void anInterruptSettlesRequestsInFlightBeforeFallingBackAndSendsNothingTwice() throws Exception {
+        int batches = 10;
+        Map<Long, DeliveryTarget> webhook = webhookTargets(EEWService.SENDER_TARGETS_PER_REQUEST * batches);
+        FakeHttpClient httpClient = FakeHttpClient.sendStatus(204, "").withSenderDelay(300);
+        EEWService service = createService(httpClient, filter -> new DeliveryPartition(webhook, Map.of()));
+
+        AtomicReference<Boolean> interruptedAfterwards = new AtomicReference<>();
+        Thread delivery = new Thread(() -> {
+            service.sendMessage(ChannelFilter.builder().build(), twoPageEntity());
+            interruptedAfterwards.set(Thread.currentThread().isInterrupted());
+        });
+        delivery.start();
+        long deadline = System.currentTimeMillis() + 5000;
+        while (httpClient.senderInFlight.get() < EEWService.SENDER_MAX_CONCURRENT_REQUESTS && System.currentTimeMillis() < deadline)
+            Thread.sleep(5);
+        delivery.interrupt();
+        delivery.join(10_000);
+        assertThat(delivery.isAlive()).isFalse();
+        assertThat(interruptedAfterwards.get()).isTrue();
+
+        // The 6 first pages in flight were accepted; nothing else reached the sender.
+        assertThat(httpClient.sentRequests).hasSize(EEWService.SENDER_MAX_CONCURRENT_REQUESTS);
+        java.util.Set<String> accepted = new java.util.HashSet<>();
+        for (HttpRequest request : httpClient.sentRequests) {
+            assertThat(bodyOf(request)).contains(PAGE_1);
+            accepted.addAll(senderTargets(request));
+        }
+
+        // Accepted channels get page 2 directly; the never-sent ones get both pages; nobody gets a page twice.
+        Map<String, List<String>> directPages = new HashMap<>();
+        for (HttpRequest request : httpClient.asyncRequests)
+            directPages.computeIfAbsent(request.uri().toString(), k -> new ArrayList<>())
+                    .add(bodyOf(request).contains(PAGE_1) ? PAGE_1 : PAGE_2);
+        assertThat(directPages).hasSize(webhook.size());
+        directPages.forEach((url, pages) -> assertThat(pages).as(url)
+                .containsExactlyElementsOf(accepted.contains(url) ? List.of(PAGE_2) : List.of(PAGE_1, PAGE_2)));
+    }
+
+    private static Map<Long, DeliveryTarget> webhookTargets(int count) {
+        Map<Long, DeliveryTarget> webhook = new HashMap<>();
+        for (long id = 0; id < count; id++)
+            webhook.put(id, new DeliveryTarget(id, "ja_jp", "https://discord.com/api/webhooks/" + (1000 + id) + "/tok"));
+        return webhook;
+    }
+
+    private static List<String> senderTargets(HttpRequest request) throws InterruptedException {
+        JsonArray requests = JsonParser.parseString(bodyOf(request)).getAsJsonArray();
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0).getAsJsonObject().get("retry_limit").getAsInt()).isEqualTo(10);
+        List<String> urls = new ArrayList<>();
+        requests.get(0).getAsJsonObject().getAsJsonArray("targets").forEach(t -> urls.add(t.getAsString()));
+        return urls;
+    }
+
+    /** Targets order is irrelevant to webhook-sender. */
+    private static JsonElement normalizeSenderBody(String body) {
+        JsonArray requests = JsonParser.parseString(body).getAsJsonArray();
+        for (JsonElement request : requests) {
+            JsonArray targets = request.getAsJsonObject().getAsJsonArray("targets");
+            List<String> sorted = new ArrayList<>();
+            targets.forEach(t -> sorted.add(t.getAsString()));
+            Collections.sort(sorted);
+            JsonArray replaced = new JsonArray();
+            sorted.forEach(replaced::add);
+            request.getAsJsonObject().add("targets", replaced);
+        }
+        return requests;
     }
 
     private EEWService createService(FakeHttpClient httpClient, String customHeader, String senderAddress, DestinationCleanup cleanup) {
@@ -257,7 +535,7 @@ class EEWServiceWebhookSenderFallbackTest {
     }
 
     private static String bodyOf(HttpRequest request) throws InterruptedException {
-        StringBuilder body = new StringBuilder();
+        java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
         CountDownLatch done = new CountDownLatch(1);
         request.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<>() {
 
@@ -268,7 +546,9 @@ class EEWServiceWebhookSenderFallbackTest {
 
             @Override
             public void onNext(ByteBuffer item) {
-                body.append(StandardCharsets.UTF_8.decode(item));
+                byte[] bytes = new byte[item.remaining()];
+                item.get(bytes);
+                body.writeBytes(bytes);
             }
 
             @Override
@@ -282,7 +562,7 @@ class EEWServiceWebhookSenderFallbackTest {
             }
         });
         assertThat(done.await(5, TimeUnit.SECONDS)).isTrue();
-        return body.toString();
+        return body.toString(StandardCharsets.UTF_8);
     }
 
     private static class FakeHttpClient extends HttpClient {
@@ -298,6 +578,10 @@ class EEWServiceWebhookSenderFallbackTest {
          */
         private int[] asyncStatuses = {204};
         private final List<HttpRequest> sentRequests = new ArrayList<>();
+        /** When positive, webhook-sender responses arrive this much later, on another thread. */
+        private long senderDelayMillis;
+        private final java.util.concurrent.atomic.AtomicInteger senderInFlight = new java.util.concurrent.atomic.AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicInteger maxSenderInFlight = new java.util.concurrent.atomic.AtomicInteger();
         private final List<HttpRequest> asyncRequests = new ArrayList<>();
 
         private FakeHttpClient(IOException sendFailure, int[] sendStatuses, String sendBody) {
@@ -316,6 +600,11 @@ class EEWServiceWebhookSenderFallbackTest {
 
         private static FakeHttpClient sendStatuses(int... statuses) {
             return new FakeHttpClient(null, statuses, "");
+        }
+
+        private FakeHttpClient withSenderDelay(long millis) {
+            this.senderDelayMillis = millis;
+            return this;
         }
 
         private FakeHttpClient withAsyncStatuses(int... statuses) {
@@ -373,7 +662,7 @@ class EEWServiceWebhookSenderFallbackTest {
         }
 
         @Override
-        public <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> responseBodyHandler) throws IOException {
+        public synchronized <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> responseBodyHandler) throws IOException {
             int callIndex = this.sentRequests.size();
             this.sentRequests.add(request);
             IOException failure = this.sendFailure.get();
@@ -387,8 +676,29 @@ class EEWServiceWebhookSenderFallbackTest {
 
         @Override
         public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> responseBodyHandler) {
-            int callIndex = this.asyncRequests.size();
-            this.asyncRequests.add(request);
+            // webhook-sender requests share the send() bookkeeping; everything else is a direct webhook.
+            if (request.uri().getHost().equals("webhook-sender.test")) {
+                CompletableFuture<HttpResponse<T>> response;
+                try {
+                    response = CompletableFuture.completedFuture(send(request, responseBodyHandler));
+                } catch (IOException e) {
+                    response = CompletableFuture.failedFuture(e);
+                }
+                if (this.senderDelayMillis == 0)
+                    return response;
+                int inFlight = this.senderInFlight.incrementAndGet();
+                this.maxSenderInFlight.accumulateAndGet(inFlight, Math::max);
+                return response.handleAsync((r, e) -> {
+                    this.senderInFlight.decrementAndGet();
+                    if (e != null) throw new CompletionException(e);
+                    return r;
+                }, CompletableFuture.delayedExecutor(this.senderDelayMillis, TimeUnit.MILLISECONDS));
+            }
+            int callIndex;
+            synchronized (this) {
+                callIndex = this.asyncRequests.size();
+                this.asyncRequests.add(request);
+            }
             return CompletableFuture.completedFuture(new SimpleResponse<>(request, statusAt(this.asyncStatuses, callIndex), null));
         }
 

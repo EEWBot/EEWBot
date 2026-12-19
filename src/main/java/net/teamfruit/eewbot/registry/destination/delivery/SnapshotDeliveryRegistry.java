@@ -5,6 +5,10 @@ import net.teamfruit.eewbot.registry.destination.DestinationConfigSource;
 import net.teamfruit.eewbot.registry.destination.DestinationDeliveryRegistry;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -20,6 +24,11 @@ public class SnapshotDeliveryRegistry implements DestinationDeliveryRegistry {
     private final ExecutorService reloadExecutor;
     private final AtomicReference<DeliverySnapshot> snapshotRef;
     private final AtomicBoolean reloadScheduled = new AtomicBoolean(false);
+    /**
+     * Filter sets delivery has used, one per list of selection keys: a reloaded snapshot pre-serializes their targets before it
+     * goes live, so nothing has to list the kinds of information being delivered.
+     */
+    private final Map<List<ChannelFilter.SelectionKey>, List<ChannelFilter>> deliveredFilterSets = new ConcurrentHashMap<>();
 
     public SnapshotDeliveryRegistry(
             DestinationConfigSource configSource,
@@ -37,9 +46,35 @@ public class SnapshotDeliveryRegistry implements DestinationDeliveryRegistry {
     public void initializeSnapshot() {
         Log.logger.info("Initializing delivery snapshot...");
         DeliverySnapshot snapshot = this.configSource.loadSnapshot();
+        snapshot.warmUpFilterSets(this.deliveredFilterSets.values());
         this.snapshotRef.set(snapshot);
         Log.logger.info("Delivery snapshot initialized: {} channels, revision {}",
                 snapshot.size(), snapshot.getRevision());
+    }
+
+    /**
+     * Treat the given filters as already delivered: every snapshot, starting with the one
+     * {@link #initializeSnapshot()} loads, pre-serializes their targets before it goes live.
+     * Call before {@link #initializeSnapshot()} so the first delivery after startup is already warm.
+     */
+    public void warmUpFilters(Collection<ChannelFilter> filters) {
+        warmUpFilterSets(filters.stream().map(List::of).toList());
+    }
+
+    /**
+     * Like {@link #warmUpFilters}, for the filter sets of {@link #getDeliveryChannelsMatchingAny}.
+     */
+    public void warmUpFilterSets(Collection<List<ChannelFilter>> filterSets) {
+        for (List<ChannelFilter> filters : filterSets)
+            rememberDeliveredFilters(filters);
+    }
+
+    private void rememberDeliveredFilters(List<ChannelFilter> filters) {
+        if (filters.isEmpty() || filters.size() > WebhookTargetsIndex.MAX_FILTERS_PER_SET
+                || filters.stream().anyMatch(java.util.Objects::isNull) || this.deliveredFilterSets.size() >= WebhookTargetsIndex.MAX_SELECTIONS)
+            return;
+        List<ChannelFilter.SelectionKey> key = filters.stream().map(ChannelFilter::selectionKey).toList();
+        this.deliveredFilterSets.putIfAbsent(key, List.copyOf(filters));
     }
 
     /**
@@ -91,6 +126,7 @@ public class SnapshotDeliveryRegistry implements DestinationDeliveryRegistry {
         if (current != null && current.getRevision() == loaded.getRevision()) {
             return; // Already up to date
         }
+        loaded.warmUpFilterSets(this.deliveredFilterSets.values());
         this.snapshotRef.set(loaded);
         Log.logger.debug("Snapshot reloaded: {} channels, revision {}",
                 loaded.size(), loaded.getRevision());
@@ -106,6 +142,22 @@ public class SnapshotDeliveryRegistry implements DestinationDeliveryRegistry {
         if (snapshot == null) {
             throw new IllegalStateException("Snapshot not initialized. Call initializeSnapshot() first.");
         }
+        if (filter != null)
+            rememberDeliveredFilters(List.of(filter));
         return snapshot.getPartitionedByWebhook(filter);
+    }
+
+    /**
+     * Reads one snapshot for all the filters: each channel appears once, through one transport, and the partition
+     * keeps the pre-serialized webhook-sender targets of the whole set.
+     */
+    @Override
+    public DeliveryPartition getDeliveryChannelsMatchingAny(List<ChannelFilter> filters) {
+        DeliverySnapshot snapshot = this.snapshotRef.get();
+        if (snapshot == null) {
+            throw new IllegalStateException("Snapshot not initialized. Call initializeSnapshot() first.");
+        }
+        rememberDeliveredFilters(filters);
+        return snapshot.getPartitionedByWebhookMatchingAny(filters);
     }
 }

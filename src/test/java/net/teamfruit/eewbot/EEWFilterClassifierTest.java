@@ -243,4 +243,79 @@ class EEWFilterClassifierTest {
         assertThat(filter.isEewAlertPresent()).isFalse();
         assertThat(filter.isIntensityPresent()).isFalse();
     }
+
+    /**
+     * Every filter set a classifier can produce (one filter, or a cancellation's list matched as a whole) must be
+     * warmed up at startup. Classifiers taking only booleans and intensities are exercised with every argument
+     * combination; others need an explicit case below, and a classifier that is neither fails here.
+     */
+    @Test
+    void deliveryFilterSetsCoverEverySetTheClassifiersProduce() throws Exception {
+        java.util.Set<List<ChannelFilter.SelectionKey>> warmed = new java.util.HashSet<>();
+        EEWFilterClassifier.deliveryFilterSets().forEach(set -> warmed.add(keyOf(set)));
+
+        java.util.Set<String> explicitlyCovered = java.util.Set.of("classifyDmdataCancellation", "classifyQuakeInfoCancellation");
+        List<List<ChannelFilter>> produced = new java.util.ArrayList<>();
+        for (java.lang.reflect.Method method : EEWFilterClassifier.class.getDeclaredMethods()) {
+            if (!java.lang.reflect.Modifier.isPublic(method.getModifiers()) || method.getName().equals("deliveryFilterSets")
+                    || method.getReturnType() != ChannelFilter.class && method.getReturnType() != List.class)
+                continue;
+            if (explicitlyCovered.contains(method.getName()))
+                continue;
+            List<List<Object>> argumentLists = argumentCombinations(method);
+            assertThat(argumentLists).as("%s takes arguments this test cannot generate: cover it explicitly", method).isNotNull();
+            for (List<Object> args : argumentLists) {
+                Object result = method.invoke(null, args.toArray());
+                if (result instanceof ChannelFilter filter) produced.add(List.of(filter));
+                else produced.add(((List<?>) result).stream().map(ChannelFilter.class::cast).toList());
+            }
+        }
+        for (SeismicIntensity warning : intensitiesOrNull()) {
+            for (SeismicIntensity forecast : intensitiesOrNull()) {
+                produced.add(EEWFilterClassifier.classifyDmdataCancellation(new DeliveryHistory(warning, forecast)));
+            }
+        }
+        for (SeismicIntensity intensity : intensitiesOrNull()) {
+            for (boolean complete : new boolean[]{true, false}) {
+                produced.add(List.of(EEWFilterClassifier.classifyQuakeInfoCancellation(new QuakeInfoStore.DeliveryHistory(intensity, complete, "test"))));
+            }
+        }
+
+        assertThat(produced).isNotEmpty();
+        for (List<ChannelFilter> set : produced) {
+            assertThat(warmed).as("filter set %s", keyOf(set)).contains(keyOf(set));
+        }
+    }
+
+    private static List<ChannelFilter.SelectionKey> keyOf(List<ChannelFilter> filters) {
+        return filters.stream().map(ChannelFilter::selectionKey).toList();
+    }
+
+    private static List<SeismicIntensity> intensitiesOrNull() {
+        List<SeismicIntensity> values = new java.util.ArrayList<>(List.of(SeismicIntensity.values()));
+        values.add(null);
+        return values;
+    }
+
+    /** Every combination of arguments, or null if a parameter type is not a boolean or an intensity. */
+    private static List<List<Object>> argumentCombinations(java.lang.reflect.Method method) {
+        List<List<Object>> combinations = new java.util.ArrayList<>();
+        combinations.add(List.of());
+        for (Class<?> type : method.getParameterTypes()) {
+            List<?> values;
+            if (type == boolean.class) values = List.of(true, false);
+            else if (type == SeismicIntensity.class) values = intensitiesOrNull();
+            else return null;
+            List<List<Object>> next = new java.util.ArrayList<>();
+            for (List<Object> prefix : combinations) {
+                for (Object value : values) {
+                    List<Object> args = new java.util.ArrayList<>(prefix);
+                    args.add(value);
+                    next.add(args);
+                }
+            }
+            combinations = next;
+        }
+        return combinations;
+    }
 }
