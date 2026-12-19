@@ -184,6 +184,56 @@ class EEWServiceDeliveryRetryTest {
         verify(this.registry).save();
     }
 
+    @Test
+    void firstChannelStartsSendingBeforeLaterChannelsBuildTheirMessages() {
+        I18n i18n = new I18n("ja_jp");
+        Map<Long, DeliveryTarget> direct = new java.util.LinkedHashMap<>();
+        direct.put(123L, new DeliveryTarget(123, "ja_jp", null));
+        direct.put(456L, new DeliveryTarget(456, "en_us", null));
+        this.service = spy(new EEWService(null, null, new RegistryDestinationCleanup(this.registry), null, i18n, null,
+                this.cleanup, null, new ConfigV2(), this.scheduler));
+        List<String> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            events.add("send " + invocation.getArgument(0));
+            return Mono.empty();
+        }).when(this.service).directSendMessagePassErrors(anyLong(), any());
+        Entity entity = mock(Entity.class);
+        when(entity.createMessages(anyString(), any())).thenAnswer(invocation -> {
+            events.add("build " + invocation.getArgument(0));
+            return List.of(this.first);
+        });
+        when(entity.createWebhooks(anyString(), any())).thenReturn(List.of());
+
+        this.service.sendMessage(new DeliveryPartition(Map.of(), direct), entity);
+
+        assertThat(events).containsExactly("build ja_jp", "send 123", "build en_us", "send 456");
+    }
+
+    @Test
+    void messageBuildFailureIsLimitedToItsChannels() {
+        I18n i18n = new I18n("ja_jp");
+        Map<Long, DeliveryTarget> direct = new java.util.LinkedHashMap<>();
+        direct.put(123L, new DeliveryTarget(123, "ja_jp", null));
+        direct.put(456L, new DeliveryTarget(456, "en_us", null));
+        this.service = spy(new EEWService(null, null, new RegistryDestinationCleanup(this.registry), null, i18n, null,
+                this.cleanup, null, new ConfigV2(), this.scheduler));
+        doReturn(Mono.empty()).when(this.service).directSendMessagePassErrors(anyLong(), any());
+        Entity entity = mock(Entity.class);
+        when(entity.createMessages(eq("ja_jp"), any())).thenThrow(new IllegalStateException("broken embed"));
+        when(entity.createMessages(eq("en_us"), any())).thenReturn(List.of(this.first));
+        when(entity.createWebhooks(anyString(), any())).thenReturn(List.of());
+        MDC.put("event.id", "build-failure-event");
+
+        this.service.sendMessage(new DeliveryPartition(Map.of(), direct), entity);
+
+        verify(this.service).directSendMessagePassErrors(456, this.first);
+        verify(this.service, never()).directSendMessagePassErrors(eq(123L), any());
+        assertThat(this.logs.list).anySatisfy(log -> {
+            assertThat(log.getFormattedMessage()).contains("Failed to build bot messages", "channelId=123");
+            assertThat(log.getMDCPropertyMap()).containsEntry("event.id", "build-failure-event");
+        });
+    }
+
     static ClientException failure(int status, String retryAfter) {
         ClientException failure = mock(ClientException.class);
         when(failure.getStatus()).thenReturn(HttpResponseStatus.valueOf(status));

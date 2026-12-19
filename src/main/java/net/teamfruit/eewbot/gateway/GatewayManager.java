@@ -231,7 +231,8 @@ public class GatewayManager implements AutoCloseable {
 
     private void submitDelivery(Runnable discordDelivery, @Nullable ExternalData externalData) {
         submitMessageOrThrow(() -> {
-            // External webhooks only subscribe, so start them before Discord delivery, which blocks on its webhook fan-out.
+            // External webhooks only hand off to their own scheduler (serialization included), so start them
+            // before Discord delivery, which blocks on its webhook fan-out.
             try {
                 if (externalData != null)
                     this.externalWebhookService.sendExternalWebhook(externalData);

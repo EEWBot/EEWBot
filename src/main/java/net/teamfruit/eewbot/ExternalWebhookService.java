@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.RejectedExecutionException;
 
 public class ExternalWebhookService {
 
@@ -39,21 +40,43 @@ public class ExternalWebhookService {
         this.scheduler = scheduler;
     }
 
+    /**
+     * Returns immediately: DTO conversion and JSON serialization (which embeds the raw XML) run on
+     * this service's scheduler, so the caller's Discord delivery is not delayed by them.
+     */
     public void sendExternalWebhook(ExternalData externalData) {
         if (this.webhookUrls.isEmpty())
             return;
-        if (this.deliveries.isDisposed()) {
+        // Taken at hand-off, so the timestamp does not include time spent queued behind other work.
+        long timestamp = Instant.now().toEpochMilli();
+        Map<String, String> context = MDC.getCopyOfContextMap();
+        Disposable.Swap preparation = Disposables.swap();
+        if (!this.deliveries.add(preparation)) {
             Log.logger.warn("External webhook dispatch rejected: service shut down");
             return;
         }
+        try {
+            preparation.update(this.scheduler.schedule(MdcUtil.wrapWithMdc(() -> {
+                try {
+                    serializeAndDispatch(externalData, timestamp, context);
+                } finally {
+                    this.deliveries.remove(preparation);
+                }
+            }, context)));
+        } catch (RejectedExecutionException error) {
+            this.deliveries.remove(preparation);
+            Log.logger.warn("External webhook dispatch rejected: service shut down");
+        }
+    }
 
+    private void serializeAndDispatch(ExternalData externalData, long timestamp, Map<String, String> context) {
         final String jsonBody;
         try {
             // Serialize once so retry attempts carry exactly the same payload and timestamp.
             Object dto = externalData.toExternalDto();
             String rawData = externalData.getRawData();
             ExternalWebhookRequest request = new ExternalWebhookRequest(
-                    externalData.getDataType(), Instant.now().toEpochMilli(),
+                    externalData.getDataType(), timestamp,
                     rawData != null ? rawData : "", dto);
             jsonBody = Codecs.GSON.toJson(request);
             Log.logger.debug("External webhook JSON content: {}", jsonBody);
@@ -62,7 +85,6 @@ public class ExternalWebhookService {
             return;
         }
 
-        Map<String, String> context = MDC.getCopyOfContextMap();
         for (String url : this.webhookUrls) {
             String destination = LogSanitizer.maskUrl(url);
             Disposable.Swap delivery = Disposables.swap();

@@ -240,6 +240,146 @@ class DmdataGatewayDeliveryTest {
         verify(this.externalWebhookService).sendExternalWebhook(any(EEW.class));
     }
 
+    @Test
+    void sameIdArrivingWhileFirstCopyIsInFlightSkipsBodyDecoding() throws IOException {
+        Logger logger = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            // The second copy arrives after socket1 claimed the ID but before it commits.
+            doAnswer(invocation -> {
+                receive(this.socket2, "in-flight-id", "invalid-base64", "gzip");
+                invocation.getArgument(0, Runnable.class).run();
+                return CompletableFuture.completedFuture(null);
+            }).when(this.messageExecutor).submit(any(Runnable.class));
+            receive(this.socket1, "in-flight-id", fixture("forecast_normal.xml"));
+
+            assertThat(appender.list).noneMatch(event -> event.getLevel().isGreaterOrEqual(Level.ERROR));
+            assertThat(this.updates).hasSize(1);
+            assertThat(this.deliveries).hasSize(1);
+            verify(this.externalWebhookService).sendExternalWebhook(any(EEW.class));
+            verify(this.webSocket, times(2)).request(1L);
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"[]", "null", "\"data\"", "{\"type\":"})
+    void malformedFrameIsLoggedAsParseFailure(String frame) {
+        ListAppender<ILoggingEvent> appender = rootAppender();
+        try {
+            this.socket1.onText(this.webSocket, frame, true);
+            assertThat(appender.list).anySatisfy(event ->
+                    assertThat(event.getFormattedMessage()).contains("failed to parse message"));
+            verify(this.webSocket).request(1L);
+        } finally {
+            detach(appender);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"type\":\"unknown\"}", "{\"type\":1}"})
+    void unknownMessageTypeIsSkippedWithoutError(String frame) {
+        ListAppender<ILoggingEvent> appender = rootAppender();
+        try {
+            this.socket1.onText(this.webSocket, frame, true);
+            assertThat(appender.list).noneMatch(event -> event.getLevel().isGreaterOrEqual(Level.ERROR));
+            assertThat(appender.list).anySatisfy(event ->
+                    assertThat(event.getFormattedMessage()).contains("unknown message type"));
+            verify(this.webSocket).request(1L);
+        } finally {
+            detach(appender);
+        }
+    }
+
+    @Test
+    void deliveredEewCarriesTheDecodedRawXml() throws IOException {
+        String xml = fixture("forecast_normal.xml");
+        receive(this.socket1, "raw-xml-id", java.util.Base64.getEncoder().encodeToString(gzip(xml)), "gzip");
+        assertThat(this.updates).hasSize(1);
+        assertThat(this.updates.getLast().current().getRawData()).isEqualTo(xml);
+    }
+
+    @Test
+    void infoLogsCarryIdentifiersButNotTheTelegramBody() throws IOException {
+        String xml = fixture("forecast_normal.xml");
+        String base64 = java.util.Base64.getEncoder().encodeToString(gzip(xml));
+        ListAppender<ILoggingEvent> appender = rootAppender();
+        try {
+            receive(this.socket1, "log-id", base64, "gzip");
+
+            List<String> infoAndAbove = appender.list.stream()
+                    .filter(event -> event.getLevel().isGreaterOrEqual(Level.INFO))
+                    .map(ILoggingEvent::getFormattedMessage).toList();
+            assertThat(infoAndAbove).anySatisfy(message -> assertThat(message)
+                    .contains("id=log-id", "type=VXSE45", "eventId=20260511102316", "serial="));
+            assertThat(infoAndAbove).noneSatisfy(message -> assertThat(message).contains(base64));
+            assertThat(infoAndAbove).noneSatisfy(message -> assertThat(message).contains("<Report"));
+        } finally {
+            detach(appender);
+        }
+    }
+
+    private static byte[] gzip(String text) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(out)) {
+            gz.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+        return out.toByteArray();
+    }
+
+    private static ListAppender<ILoggingEvent> rootAppender() {
+        Logger logger = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        return appender;
+    }
+
+    private static void detach(ListAppender<ILoggingEvent> appender) {
+        ((Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME)).detachAppender(appender);
+        appender.stop();
+    }
+
+    @Test
+    void parkedCopyIsTakenOverWhenTheFirstCopyFailsToEnqueue() throws IOException {
+        String xml = fixture("forecast_normal.xml");
+        // Socket 2's copy arrives while socket 1 holds the ID, then socket 1's enqueue fails.
+        doAnswer(invocation -> {
+            receive(this.socket2, "handover-id", xml);
+            throw new RejectedExecutionException("test rejection");
+        }).doAnswer(invocation -> {
+            invocation.getArgument(0, Runnable.class).run();
+            return CompletableFuture.completedFuture(null);
+        }).when(this.messageExecutor).submit(any(Runnable.class));
+
+        receive(this.socket1, "handover-id", xml);
+
+        assertThat(this.updates).hasSize(1);
+        assertThat(this.deliveries).hasSize(1);
+        verify(this.messageExecutor, times(2)).submit(any(Runnable.class));
+        verify(this.externalWebhookService).sendExternalWebhook(any(EEW.class));
+
+        // Committed by the taken-over copy: a later retransmission is not decoded.
+        receive(this.socket2, "handover-id", "invalid-base64", "gzip");
+        assertThat(this.updates).hasSize(1);
+    }
+
+    @Test
+    void testTelegramReleasesItsIdClaim() throws IOException {
+        String xml = fixture("forecast_normal.xml");
+        String message = Codecs.GSON.toJson(Map.of("type", "data", "version", "2.0", "id", "test-then-real",
+                "head", Map.of("type", "VXSE45", "test", true), "body", xml));
+        this.socket1.onText(this.webSocket, message, true);
+        assertThat(this.updates).isEmpty();
+
+        receive(this.socket2, "test-then-real", xml);
+        assertThat(this.updates).hasSize(1);
+    }
+
     @ParameterizedTest
     @EnumSource(JMAInfoType.class)
     void distinctIdWithSameSerialIsDeliveredIncludingDecimatedChannels(JMAInfoType type) throws IOException {

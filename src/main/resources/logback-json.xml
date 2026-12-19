@@ -23,8 +23,17 @@
         <appender-ref ref="FILE"/>
     </appender>
 
-    <root level="INFO">
+    <!-- Keep console writes off the calling thread (e.g. the DMDATA WebSocket listener).
+         discardingThreshold=0 keeps INFO and below from being dropped when the queue fills;
+         a full queue blocks instead of losing events. -->
+    <appender name="ASYNC_CONSOLE" class="ch.qos.logback.classic.AsyncAppender">
+        <queueSize>1024</queueSize>
+        <discardingThreshold>0</discardingThreshold>
         <appender-ref ref="CONSOLE"/>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="ASYNC_CONSOLE"/>
         <appender-ref ref="ASYNC"/>
     </root>
 </configuration>

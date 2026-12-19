@@ -2,6 +2,9 @@ package net.teamfruit.eewbot.gateway;
 
 import com.fasterxml.jackson.core.JacksonException;
 import com.github.benmanes.caffeine.cache.Ticker;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParseException;
+import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
 import net.teamfruit.eewbot.Codecs;
 import net.teamfruit.eewbot.Log;
@@ -27,6 +30,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
 
@@ -51,6 +55,7 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
     private volatile WebSocketConnection webSocket2;
 
     private final EewTelegramSequencer sequencer;
+    private final InFlightTelegramClaims<DmdataWSData> inFlightTelegrams;
 
     @FunctionalInterface
     public interface Listener {
@@ -70,11 +75,12 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
         this.reconnectScheduler = reconnectScheduler;
         this.wsBaseTest = wsBaseTest != null ? wsBaseTest : "";
         this.sequencer = new EewTelegramSequencer(ticker);
+        this.inFlightTelegrams = new InFlightTelegramClaims<>(this.sequencer::isCommittedTelegramId);
     }
 
     // Ordering, duplicate suppression and numbering live in the sequencer; the listener only
     // enqueues delivery, so Discord I/O remains asynchronous.
-    void processEEW(@Nullable String telegramId, EEW eew, String xml) {
+    void processEEW(@Nullable String telegramId, EEW eew, Supplier<String> xml) {
         if (this.closed)
             return;
         this.sequencer.accept(telegramId, eew, xml, this::onNewData);
@@ -502,14 +508,20 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
                 MDC.put("gateway", "dmdata");
                 MDC.put("gateway.connection", WebSocketConnection.this.connectionName);
                 try {
-                    DmdataWSMessage message = Codecs.GSON.fromJson(dataString, DmdataWSMessage.class);
-                    switch (message.getType()) {
+                    // Tokenize once: the DATA body (Base64 telegram) is by far the largest part of the frame.
+                    JsonElement json = JsonParser.parseString(dataString);
+                    DmdataWSMessage.Type type = messageType(json);
+                    if (type == null) {
+                        Log.logger.warn("DMDATA WebSocket {}: unknown message type: {}", WebSocketConnection.this.connectionName, dataString);
+                        return WebSocket.Listener.super.onText(webSocket, data, true);
+                    }
+                    switch (type) {
                         case START:
-                            DmdataWSStart wsStart = Codecs.GSON.fromJson(dataString, DmdataWSStart.class);
+                            DmdataWSStart wsStart = Codecs.GSON.fromJson(json, DmdataWSStart.class);
                             Log.logger.info("DMDATA WebSocket {}: start: {}", WebSocketConnection.this.connectionName, wsStart);
                             break;
                         case PING:
-                            DmdataWSPing wsPing = Codecs.GSON.fromJson(dataString, DmdataWSPing.class);
+                            DmdataWSPing wsPing = Codecs.GSON.fromJson(json, DmdataWSPing.class);
                             Log.logger.trace("DMDATA WebSocket {}: ping: {}", WebSocketConnection.this.connectionName, wsPing.getPingId());
 
                             DmdataWSPong wsPong = new DmdataWSPong(wsPing.getPingId());
@@ -517,43 +529,15 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
                             Log.logger.trace("DMDATA WebSocket {}: pong: {}", WebSocketConnection.this.connectionName, wsPong.getPingId());
                             break;
                         case DATA:
-                            DmdataWSData wsData = Codecs.GSON.fromJson(dataString, DmdataWSData.class);
-                            // Skip body decoding for committed IDs. processEEW still checks atomically
-                            // when concurrent arrivals both reach here before the first one commits.
-                            if (DmdataGateway.this.sequencer.isCommittedTelegramId(wsData.getId())) {
-                                Log.logger.debug("DMDATA WebSocket {}: duplicate telegram ID: {}", WebSocketConnection.this.connectionName, wsData.getId());
-                                break;
-                            }
-                            Log.logger.info("DMDATA WebSocket {}: data: {}", WebSocketConnection.this.connectionName, wsData);
-
-                            if (!wsData.getVersion().equals("2.0")) {
-                                Log.logger.warn("DMDATA WebSocket {}: data version is not 2.0, may not be compatible", WebSocketConnection.this.connectionName);
-                            }
-
-                            String bodyString = DmdataTelegramDecoder.decodeBody(wsData);
-                            Log.logger.debug("DMDATA WebSocket {}: data body: {}", WebSocketConnection.this.connectionName, bodyString);
-
-                            String telegramType = wsData.getHead().getType();
-                            AbstractEEW eew = DmdataTelegramDecoder.parse(telegramType, bodyString);
-                            if (eew == null) {
-                                Log.logger.warn("DMDATA WebSocket {}: unknown telegram type: {}", WebSocketConnection.this.connectionName, telegramType);
-                                break;
-                            }
-                            boolean isTest = wsData.getHead().isTest() || eew.getStatus() != JMAStatus.通常;
-                            MDC.put("event.id", eew.getEventId());
-                            MDC.put("event.type", "eew");
-                            Log.logger.info(isTest ? "DMDATA WebSocket {}: test EEW: {}" : "DMDATA WebSocket {}:  EEW: {}", WebSocketConnection.this.connectionName, eew);
-
-                            if (!isTest) {
-                                processEEW(wsData.getId(), eew, bodyString);
-                            }
+                            DmdataWSData wsData = Codecs.GSON.fromJson(json, DmdataWSData.class);
+                            receiveData(wsData);
                             break;
                         case ERROR:
-                            DmdataWSError wsError = Codecs.GSON.fromJson(dataString, DmdataWSError.class);
+                            DmdataWSError wsError = Codecs.GSON.fromJson(json, DmdataWSError.class);
                             Log.logger.error("DMDATA WebSocket {}: error message: {}", WebSocketConnection.this.connectionName, wsError);
                             break;
                     }
-                } catch (JsonSyntaxException | JacksonException e) {
+                } catch (JsonParseException | JacksonException e) {
                     Log.logger.error("DMDATA WebSocket {}: failed to parse message: {}", WebSocketConnection.this.connectionName, dataString, e);
                 } catch (IOException e) {
                     Log.logger.error("DMDATA WebSocket {}: failed to decompress message: {}", WebSocketConnection.this.connectionName, dataString, e);
@@ -563,6 +547,88 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
                     MDC.clear();
                 }
                 return WebSocket.Listener.super.onText(webSocket, data, true);
+            }
+
+            /** Reads {@code type} from the parsed frame; a frame that is not a JSON object is a parse error, as with Gson binding. */
+            private static @Nullable DmdataWSMessage.Type messageType(JsonElement json) {
+                if (!json.isJsonObject())
+                    throw new JsonSyntaxException("Expected a JSON object but was " + json);
+                JsonElement type = json.getAsJsonObject().get("type");
+                if (type == null || !type.isJsonPrimitive() || !type.getAsJsonPrimitive().isString())
+                    return null;
+                return DmdataWSMessage.Type.fromWire(type.getAsString());
+            }
+
+            /**
+             * Claims the ID before decoding so the copy from the other socket is not decoded in parallel;
+             * that copy is parked and taken over here if this one ends without committing.
+             * processEEW still deduplicates atomically (e.g. blank IDs).
+             */
+            private void receiveData(DmdataWSData wsData) throws IOException {
+                if (!DmdataGateway.this.inFlightTelegrams.tryClaim(wsData.getId(), wsData)) {
+                    Log.logger.debug("DMDATA WebSocket {}: duplicate telegram ID: {}", WebSocketConnection.this.connectionName, wsData.getId());
+                    return;
+                }
+                try {
+                    handleData(wsData);
+                } finally {
+                    // Runs on failure too, so the other socket's copy survives this one's failure.
+                    DmdataWSData parked = DmdataGateway.this.inFlightTelegrams.release(wsData.getId());
+                    if (parked != null)
+                        takeOver(parked);
+                }
+            }
+
+            private void takeOver(DmdataWSData parked) {
+                Log.logger.info("DMDATA WebSocket {}: taking over uncommitted telegram from the other connection: {}",
+                        WebSocketConnection.this.connectionName, parked.getId());
+                try {
+                    receiveData(parked);
+                } catch (IOException | RuntimeException e) {
+                    // The original frame text is not kept; the message carries the ID and type.
+                    Log.logger.error("DMDATA WebSocket {}: failed to process taken-over telegram: {}",
+                            WebSocketConnection.this.connectionName, parked.getId(), e);
+                }
+            }
+
+            private void handleData(DmdataWSData wsData) throws IOException {
+                String connectionName = WebSocketConnection.this.connectionName;
+                if (!"2.0".equals(wsData.getVersion())) {
+                    Log.logger.warn("DMDATA WebSocket {}: data version is not 2.0, may not be compatible", connectionName);
+                }
+
+                byte[] body = DmdataTelegramDecoder.decodeBody(wsData);
+                String telegramType = wsData.getHead().getType();
+                AbstractEEW eew = DmdataTelegramDecoder.parse(telegramType, body);
+                if (eew == null) {
+                    Log.logger.warn("DMDATA WebSocket {}: unknown telegram type: id={}, type={}", connectionName, wsData.getId(), telegramType);
+                    if (Log.logger.isDebugEnabled()) {
+                        Log.logger.debug("DMDATA WebSocket {}: data: {}", connectionName, wsData);
+                        Log.logger.debug("DMDATA WebSocket {}: data body: {}", connectionName, new String(body, java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    return;
+                }
+                boolean isTest = wsData.getHead().isTest() || eew.getStatus() != JMAStatus.通常;
+                MDC.put("event.id", eew.getEventId());
+                MDC.put("event.type", "eew");
+
+                // Enqueue delivery first. INFO carries only identifying fields: the console appender is
+                // synchronous and still delays the next frame. Full content goes to DEBUG.
+                try {
+                    if (!isTest) {
+                        processEEW(wsData.getId(), eew, eew::getRawData);
+                    }
+                } finally {
+                    // Head fields only: body-derived flags could throw here for unusual (e.g. test) telegrams.
+                    Log.logger.info("DMDATA WebSocket {}: {}: id={}, type={}, eventId={}, serial={}, infoType={}",
+                            connectionName, isTest ? "test EEW" : "EEW", wsData.getId(), telegramType,
+                            eew.getEventId(), eew.getSerial(), eew.getInfoType());
+                    if (Log.logger.isDebugEnabled()) {
+                        Log.logger.debug("DMDATA WebSocket {}: data: {}", connectionName, wsData);
+                        Log.logger.debug("DMDATA WebSocket {}: EEW: {}", connectionName, eew);
+                        Log.logger.debug("DMDATA WebSocket {}: data body: {}", connectionName, eew.getRawData());
+                    }
+                }
             }
 
             @Override

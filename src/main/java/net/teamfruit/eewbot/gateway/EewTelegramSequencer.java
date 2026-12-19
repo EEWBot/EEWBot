@@ -19,6 +19,7 @@ import java.time.Instant;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Decides which EEW telegrams are accepted and in what relation to earlier ones:
@@ -65,8 +66,7 @@ final class EewTelegramSequencer {
 
     /**
      * Cheap pre-check that lets callers skip body decoding for committed IDs.
-     * {@link #accept} still checks atomically when concurrent arrivals both pass this
-     * before the first one commits.
+     * {@link #accept} still checks atomically.
      */
     boolean isCommittedTelegramId(@Nullable String telegramId) {
         return StringUtils.isNotBlank(telegramId) && this.receivedTelegramIds.getIfPresent("id:" + telegramId) != null;
@@ -79,7 +79,7 @@ final class EewTelegramSequencer {
      * filtered it). Numbering, delivery state and the ID are not committed if the sink throws.
      * Actual Discord/external-webhook delivery is asynchronous and outside this guarantee.
      */
-    synchronized void accept(@Nullable String telegramId, EEW eew, String xml, Consumer<DmdataEEWUpdate> sink) {
+    synchronized void accept(@Nullable String telegramId, EEW eew, Supplier<String> xml, Consumer<DmdataEEWUpdate> sink) {
         String telegramKey = telegramKey(telegramId, xml);
         // Read without rewriting duplicates, so retransmission does not renew the TTL.
         if (this.receivedTelegramIds.getIfPresent(telegramKey) != null)
@@ -123,12 +123,12 @@ final class EewTelegramSequencer {
         this.receivedTelegramIds.put(telegramKey, true);
     }
 
-    private static String telegramKey(@Nullable String id, String xml) {
+    private static String telegramKey(@Nullable String id, Supplier<String> xml) {
         if (StringUtils.isNotBlank(id))
             return "id:" + id;
         // Only missing IDs use a body hash; keep its namespace separate from DMDATA IDs.
         try {
-            return "xml:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(xml.getBytes(StandardCharsets.UTF_8)));
+            return "xml:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(xml.get().getBytes(StandardCharsets.UTF_8)));
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is unavailable", e);
         }
