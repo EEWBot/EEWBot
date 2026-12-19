@@ -18,6 +18,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 /**
@@ -33,6 +35,7 @@ final class EewTelegramSequencer {
     private final Cache<String, Integer> maximumAnnouncementSerials;
     private final Cache<String, Boolean> receivedTelegramIds;
     private final EewConcurrentNumbering concurrentNumbering;
+    private final Set<String> inFlightTelegramIds = ConcurrentHashMap.newKeySet();
 
     private record EEWState(EEW eew, int serialNo, SeismicIntensity maxIntensitySoFar,
                             DmdataEEWUpdate.DeliveryHistory deliveryHistory, boolean finalReceived, boolean cancelled) {
@@ -64,12 +67,29 @@ final class EewTelegramSequencer {
     }
 
     /**
-     * Cheap pre-check that lets callers skip body decoding for committed IDs.
-     * {@link #accept} still checks atomically when concurrent arrivals both pass this
-     * before the first one commits.
+     * Claims a telegram ID before body decoding so that the same telegram arriving on another
+     * socket a few milliseconds later is not decoded twice. Returns false when the ID is already
+     * committed or another socket is decoding it; the caller must then drop the message.
+     * A true result must be paired with {@link #releaseTelegramId} once processing ends,
+     * whatever the outcome. Blank IDs cannot be claimed and always return true;
+     * {@link #accept} still deduplicates them by body hash.
      */
-    boolean isCommittedTelegramId(@Nullable String telegramId) {
-        return StringUtils.isNotBlank(telegramId) && this.receivedTelegramIds.getIfPresent("id:" + telegramId) != null;
+    boolean tryClaimTelegramId(@Nullable String telegramId) {
+        if (StringUtils.isBlank(telegramId))
+            return true;
+        if (this.receivedTelegramIds.getIfPresent("id:" + telegramId) != null)
+            return false;
+        return this.inFlightTelegramIds.add(telegramId);
+    }
+
+    /**
+     * Ends a claim made by {@link #tryClaimTelegramId}. A committed ID stays rejected by the
+     * committed-ID cache; an uncommitted one (parse failure, test telegram, sink failure) can be
+     * processed again by a later arrival.
+     */
+    void releaseTelegramId(@Nullable String telegramId) {
+        if (StringUtils.isNotBlank(telegramId))
+            this.inFlightTelegramIds.remove(telegramId);
     }
 
     /**

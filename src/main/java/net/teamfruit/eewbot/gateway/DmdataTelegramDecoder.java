@@ -1,6 +1,5 @@
 package net.teamfruit.eewbot.gateway;
 
-import com.fasterxml.jackson.core.JacksonException;
 import net.teamfruit.eewbot.Codecs;
 import net.teamfruit.eewbot.entity.dmdata.ws.DmdataWSData;
 import net.teamfruit.eewbot.entity.jma.telegram.AbstractEEW;
@@ -23,17 +22,19 @@ final class DmdataTelegramDecoder {
     private DmdataTelegramDecoder() {
     }
 
-    /** Returns the telegram XML, undoing the transport compression if any. */
-    static String decodeBody(DmdataWSData data) throws IOException {
+    private static final int INFLATE_BUFFER_SIZE = 8192;
+
+    /** Returns the telegram XML bytes, undoing the transport compression if any. */
+    static byte[] decodeBody(DmdataWSData data) throws IOException {
         if (Strings.CS.equals(data.getCompression(), "gzip"))
             return decompressGZIPBase64(data.getBody());
         if (Strings.CS.equals(data.getCompression(), "zip"))
             return decompressZipBase64(data.getBody());
-        return data.getBody();
+        return data.getBody().getBytes(StandardCharsets.UTF_8);
     }
 
-    /** Returns null for telegram types this bot does not handle. */
-    static @Nullable AbstractEEW parse(String telegramType, String xml) throws JacksonException {
+    /** Returns null for telegram types this bot does not handle. The raw XML is kept on the result. */
+    static @Nullable AbstractEEW parse(String telegramType, byte[] xml) throws IOException {
         Class<? extends AbstractEEW> eewClass;
         if ("VXSE45".equals(telegramType)) {
             eewClass = VXSE45Impl.class;
@@ -42,21 +43,22 @@ final class DmdataTelegramDecoder {
         } else {
             return null;
         }
+        // Parse the bytes directly; the String is still needed for the raw payload downstream.
         AbstractEEW eew = Codecs.XML_MAPPER.readValue(xml, eewClass);
-        eew.setRawData(xml);
+        eew.setRawData(new String(xml, StandardCharsets.UTF_8));
         return eew;
     }
 
-    static String decompressGZIPBase64(String compressedBase64) throws IOException {
-        try (InputStream in = new GZIPInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(compressedBase64)))) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+    static byte[] decompressGZIPBase64(String compressedBase64) throws IOException {
+        try (InputStream in = new GZIPInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(compressedBase64)), INFLATE_BUFFER_SIZE)) {
+            return in.readAllBytes();
         }
     }
 
-    static String decompressZipBase64(String compressedBase64) throws IOException {
+    static byte[] decompressZipBase64(String compressedBase64) throws IOException {
         try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(compressedBase64)))) {
             in.getNextEntry();
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return in.readAllBytes();
         }
     }
 }

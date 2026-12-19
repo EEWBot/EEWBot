@@ -240,6 +240,44 @@ class DmdataGatewayDeliveryTest {
         verify(this.externalWebhookService).sendExternalWebhook(any(EEW.class));
     }
 
+    @Test
+    void sameIdArrivingWhileFirstCopyIsInFlightSkipsBodyDecoding() throws IOException {
+        Logger logger = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            // The second copy arrives after socket1 claimed the ID but before it commits.
+            doAnswer(invocation -> {
+                receive(this.socket2, "in-flight-id", "invalid-base64", "gzip");
+                invocation.getArgument(0, Runnable.class).run();
+                return CompletableFuture.completedFuture(null);
+            }).when(this.messageExecutor).submit(any(Runnable.class));
+            receive(this.socket1, "in-flight-id", fixture("forecast_normal.xml"));
+
+            assertThat(appender.list).noneMatch(event -> event.getLevel().isGreaterOrEqual(Level.ERROR));
+            assertThat(this.updates).hasSize(1);
+            assertThat(this.deliveries).hasSize(1);
+            verify(this.externalWebhookService).sendExternalWebhook(any(EEW.class));
+            verify(this.webSocket, times(2)).request(1L);
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+    }
+
+    @Test
+    void testTelegramReleasesItsIdClaim() throws IOException {
+        String xml = fixture("forecast_normal.xml");
+        String message = Codecs.GSON.toJson(Map.of("type", "data", "version", "2.0", "id", "test-then-real",
+                "head", Map.of("type", "VXSE45", "test", true), "body", xml));
+        this.socket1.onText(this.webSocket, message, true);
+        assertThat(this.updates).isEmpty();
+
+        receive(this.socket2, "test-then-real", xml);
+        assertThat(this.updates).hasSize(1);
+    }
+
     @ParameterizedTest
     @EnumSource(JMAInfoType.class)
     void distinctIdWithSameSerialIsDeliveredIncludingDecimatedChannels(JMAInfoType type) throws IOException {

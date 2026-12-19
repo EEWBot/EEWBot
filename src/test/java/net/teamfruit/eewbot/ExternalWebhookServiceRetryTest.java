@@ -201,6 +201,55 @@ class ExternalWebhookServiceRetryTest {
     }
 
     @Test
+    void serializationRunsOnTheServiceSchedulerNotTheCaller() throws Exception {
+        CompletableFuture<Thread> serializingThread = new CompletableFuture<>();
+        when(this.data.toExternalDto()).thenAnswer(invocation -> {
+            serializingThread.complete(Thread.currentThread());
+            return Map.of("eventId", "test-event");
+        });
+        ExternalWebhookService realService = serviceOnRealScheduler();
+        try {
+            realService.sendExternalWebhook(this.data);
+            assertThat(serializingThread.get(5, TimeUnit.SECONDS)).isNotSameAs(Thread.currentThread());
+        } finally {
+            realService.shutdown();
+        }
+    }
+
+    @Test
+    void shutdownBeforeSerializationCancelsTheDispatch() throws Exception {
+        reactor.core.scheduler.Scheduler single = reactor.core.scheduler.Schedulers.newSingle("test-external-webhook");
+        ExternalWebhookService realService = new ExternalWebhookService(config(), this.client, single);
+        CountDownLatch blocked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        single.schedule(() -> {
+            blocked.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(blocked.await(5, TimeUnit.SECONDS)).isTrue();
+        realService.sendExternalWebhook(this.data);
+        realService.shutdown();
+        release.countDown();
+        verify(this.data, never()).toExternalDto();
+        assertThat(this.requests).isEmpty();
+    }
+
+    private ExternalWebhookService serviceOnRealScheduler() {
+        return new ExternalWebhookService(config(), this.client,
+                reactor.core.scheduler.Schedulers.newSingle("test-external-webhook"));
+    }
+
+    private static ConfigV2 config() {
+        ConfigV2 config = new ConfigV2();
+        config.getExternalWebhook().setUrls(List.of(URL, "https://success.example/notify"));
+        return config;
+    }
+
+    @Test
     void serializationFailureIsLoggedWithoutSendingOrRetrying() {
         when(this.data.toExternalDto()).thenThrow(new IllegalArgumentException("bad payload"));
         this.service.sendExternalWebhook(this.data);
