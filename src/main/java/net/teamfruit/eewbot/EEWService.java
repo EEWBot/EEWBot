@@ -23,10 +23,12 @@ import net.teamfruit.eewbot.registry.destination.delivery.WebhookSenderBatch;
 import net.teamfruit.eewbot.registry.destination.delivery.WebhookSenderTargets;
 import net.teamfruit.eewbot.registry.destination.model.ChannelFilter;
 import org.slf4j.MDC;
+import org.jetbrains.annotations.Nullable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
+import reactor.util.concurrent.Queues;
 
 import java.io.IOException;
 import java.net.URI;
@@ -40,7 +42,6 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 
 public class EEWService {
 
@@ -227,17 +228,15 @@ public class EEWService {
 
     private void sendMessageD4J(Map<Long, DeliveryTarget> channels, Function<String, List<MessageCreateSpec>> msgByLang) {
         List<Long> erroredChannels = new ArrayList<>();
-        Flux.merge(channels.entrySet().stream()
-                        .map(entry -> sendMessagesInOrder(entry.getKey(), msgByLang.apply(entry.getValue().lang()))
-                                .doOnError(ClientException.class, err -> {
-                                    if ((err.getStatus() == HttpResponseStatus.NOT_FOUND || err.getStatus() == HttpResponseStatus.FORBIDDEN)) {
-                                        synchronized (erroredChannels) {
-                                            erroredChannels.add(entry.getKey());
-                                        }
-                                    }
-                                })
-                                .onErrorResume(e -> Mono.empty()))
-                        .collect(Collectors.toList()))
+        // Past the first SMALL_BUFFER_SIZE channels, mapping runs on whichever thread completed a channel,
+        // so take the MDC (event.id etc.) from the caller now.
+        Map<String, String> context = MDC.getCopyOfContextMap();
+        // Channels are mapped lazily, so the first channel starts sending as soon as its own language's
+        // messages are built, instead of after every channel's pipeline has been assembled.
+        // Same concurrency and prefetch as the previous Flux.merge(Iterable).
+        Flux.fromIterable(channels.entrySet())
+                .flatMap(entry -> withMdc(context, () -> sendToChannel(entry.getKey(), entry.getValue(), msgByLang, erroredChannels)),
+                        Queues.SMALL_BUFFER_SIZE, Queues.XS_BUFFER_SIZE)
                 .doOnComplete(() -> {
                     if (!erroredChannels.isEmpty()) {
                         submitCleanup(() -> {
@@ -254,6 +253,41 @@ public class EEWService {
                     }
                 })
                 .subscribe(ignored -> { }, error -> Log.logger.error("Bot delivery fan-out failed: {}", DeliveryRetry.describe(error)));
+    }
+
+    /** Runs with the given MDC in place and restores the thread's own afterwards. */
+    private static <T> T withMdc(@Nullable Map<String, String> context, java.util.function.Supplier<T> task) {
+        Map<String, String> previous = MDC.getCopyOfContextMap();
+        if (context != null) MDC.setContextMap(context);
+        else MDC.clear();
+        try {
+            return task.get();
+        } finally {
+            if (previous != null) MDC.setContextMap(previous);
+            else MDC.clear();
+        }
+    }
+
+    private Flux<Message> sendToChannel(long channelId, DeliveryTarget target,
+                                        Function<String, List<MessageCreateSpec>> msgByLang, List<Long> erroredChannels) {
+        List<MessageCreateSpec> specs;
+        try {
+            specs = Objects.requireNonNull(msgByLang.apply(target.lang()), "no bot messages for language");
+        } catch (RuntimeException error) {
+            // Built inside the fan-out now: keep a build failure to this channel instead of ending the fan-out.
+            Log.logger.error("Failed to build bot messages: channelId={}, lang={}, error={}",
+                    channelId, target.lang(), DeliveryRetry.describe(error));
+            return Flux.empty();
+        }
+        return sendMessagesInOrder(channelId, specs)
+                .doOnError(ClientException.class, err -> {
+                    if ((err.getStatus() == HttpResponseStatus.NOT_FOUND || err.getStatus() == HttpResponseStatus.FORBIDDEN)) {
+                        synchronized (erroredChannels) {
+                            erroredChannels.add(channelId);
+                        }
+                    }
+                })
+                .onErrorResume(e -> Mono.empty());
     }
 
     private void sendWebhook(List<List<DiscordWebhookRequest>> webhookChunks, int fromChunkIndex, Map<Long, DeliveryTarget> webhookChannels, WebhookFallback onError) {
