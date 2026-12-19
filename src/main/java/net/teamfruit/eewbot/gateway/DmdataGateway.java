@@ -5,6 +5,7 @@ import com.github.benmanes.caffeine.cache.Ticker;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonSyntaxException;
 import net.teamfruit.eewbot.Codecs;
 import net.teamfruit.eewbot.Log;
 import net.teamfruit.eewbot.entity.dmdata.DmdataEEWUpdate;
@@ -29,6 +30,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
 
@@ -76,7 +78,7 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
 
     // Ordering, duplicate suppression and numbering live in the sequencer; the listener only
     // enqueues delivery, so Discord I/O remains asynchronous.
-    void processEEW(@Nullable String telegramId, EEW eew, String xml) {
+    void processEEW(@Nullable String telegramId, EEW eew, Supplier<String> xml) {
         if (this.closed)
             return;
         this.sequencer.accept(telegramId, eew, xml, this::onNewData);
@@ -506,8 +508,12 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
                 try {
                     // Tokenize once: the DATA body (Base64 telegram) is by far the largest part of the frame.
                     JsonElement json = JsonParser.parseString(dataString);
-                    DmdataWSMessage message = Codecs.GSON.fromJson(json, DmdataWSMessage.class);
-                    switch (message.getType()) {
+                    DmdataWSMessage.Type type = messageType(json);
+                    if (type == null) {
+                        Log.logger.warn("DMDATA WebSocket {}: unknown message type: {}", WebSocketConnection.this.connectionName, dataString);
+                        return WebSocket.Listener.super.onText(webSocket, data, true);
+                    }
+                    switch (type) {
                         case START:
                             DmdataWSStart wsStart = Codecs.GSON.fromJson(json, DmdataWSStart.class);
                             Log.logger.info("DMDATA WebSocket {}: start: {}", WebSocketConnection.this.connectionName, wsStart);
@@ -551,6 +557,16 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
                 return WebSocket.Listener.super.onText(webSocket, data, true);
             }
 
+            /** Reads {@code type} from the parsed frame; a frame that is not a JSON object is a parse error, as with Gson binding. */
+            private static @Nullable DmdataWSMessage.Type messageType(JsonElement json) {
+                if (!json.isJsonObject())
+                    throw new JsonSyntaxException("Expected a JSON object but was " + json);
+                JsonElement type = json.getAsJsonObject().get("type");
+                if (type == null || !type.isJsonPrimitive() || !type.getAsJsonPrimitive().isString())
+                    return null;
+                return DmdataWSMessage.Type.fromWire(type.getAsString());
+            }
+
             private void handleData(DmdataWSData wsData) throws IOException {
                 String connectionName = WebSocketConnection.this.connectionName;
                 if (!"2.0".equals(wsData.getVersion())) {
@@ -574,11 +590,12 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
                 // Enqueue delivery first; the large toString() logging below stays off the critical path.
                 try {
                     if (!isTest) {
-                        processEEW(wsData.getId(), eew, eew.getRawData());
+                        processEEW(wsData.getId(), eew, eew::getRawData);
                     }
                 } finally {
                     Log.logger.info("DMDATA WebSocket {}: data: {}", connectionName, wsData);
-                    Log.logger.debug("DMDATA WebSocket {}: data body: {}", connectionName, eew.getRawData());
+                    if (Log.logger.isDebugEnabled())
+                        Log.logger.debug("DMDATA WebSocket {}: data body: {}", connectionName, eew.getRawData());
                     Log.logger.info(isTest ? "DMDATA WebSocket {}: test EEW: {}" : "DMDATA WebSocket {}:  EEW: {}", connectionName, eew);
                 }
             }

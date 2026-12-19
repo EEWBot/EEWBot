@@ -1,5 +1,6 @@
 package net.teamfruit.eewbot.entity.jma;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlElementWrapper;
 import com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlProperty;
@@ -7,6 +8,7 @@ import com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlRootElement;
 import net.teamfruit.eewbot.entity.Entity;
 import org.jetbrains.annotations.Nullable;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 
@@ -21,7 +23,12 @@ public abstract class AbstractJMAReport implements Entity, JMAReport {
     @JacksonXmlProperty(localName = "Head")
     protected Head head;
 
-    protected String rawData;
+    // Either the decoded XML, or its UTF-8 bytes still waiting to be decoded on first use.
+    // rawData is always published before rawDataBytes is cleared; see getRawData().
+    @JsonIgnore
+    private volatile String rawData;
+    @JsonIgnore
+    private transient volatile byte[] rawDataBytes;
 
     public Control getControl() {
         return this.control;
@@ -31,12 +38,33 @@ public abstract class AbstractJMAReport implements Entity, JMAReport {
         return this.head;
     }
 
+    /** Decodes lazily when the XML was given as bytes, so the decode stays off the receive path. */
+    @JsonIgnore
     public String getRawData() {
-        return this.rawData;
+        String data = this.rawData;
+        if (data != null)
+            return data;
+        byte[] bytes = this.rawDataBytes;
+        if (bytes == null)
+            // Another thread may have decoded and cleared the bytes after our first read.
+            return this.rawData;
+        data = new String(bytes, StandardCharsets.UTF_8);
+        this.rawData = data;
+        this.rawDataBytes = null;
+        return data;
     }
 
+    @JsonIgnore
     public void setRawData(String rawData) {
+        this.rawDataBytes = null;
         this.rawData = rawData;
+    }
+
+    /** Keeps the UTF-8 XML as is; {@link #getRawData()} decodes it on first use. Takes ownership of the array. */
+    @JsonIgnore
+    public void setRawDataUtf8(byte[] rawData) {
+        this.rawData = null;
+        this.rawDataBytes = rawData;
     }
 
     @Override

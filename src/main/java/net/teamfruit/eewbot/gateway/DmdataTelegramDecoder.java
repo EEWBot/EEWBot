@@ -43,9 +43,9 @@ final class DmdataTelegramDecoder {
         } else {
             return null;
         }
-        // Parse the bytes directly; the String is still needed for the raw payload downstream.
         AbstractEEW eew = Codecs.XML_MAPPER.readValue(xml, eewClass);
-        eew.setRawData(new String(xml, StandardCharsets.UTF_8));
+        // Decoded to a String only when used (external webhook, debug log, ID-less dedup), off the receive path.
+        eew.setRawDataUtf8(xml);
         return eew;
     }
 

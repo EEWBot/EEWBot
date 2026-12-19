@@ -266,6 +266,64 @@ class DmdataGatewayDeliveryTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"[]", "null", "\"data\"", "{\"type\":"})
+    void malformedFrameIsLoggedAsParseFailure(String frame) {
+        ListAppender<ILoggingEvent> appender = rootAppender();
+        try {
+            this.socket1.onText(this.webSocket, frame, true);
+            assertThat(appender.list).anySatisfy(event ->
+                    assertThat(event.getFormattedMessage()).contains("failed to parse message"));
+            verify(this.webSocket).request(1L);
+        } finally {
+            detach(appender);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"type\":\"unknown\"}", "{\"type\":1}"})
+    void unknownMessageTypeIsSkippedWithoutError(String frame) {
+        ListAppender<ILoggingEvent> appender = rootAppender();
+        try {
+            this.socket1.onText(this.webSocket, frame, true);
+            assertThat(appender.list).noneMatch(event -> event.getLevel().isGreaterOrEqual(Level.ERROR));
+            assertThat(appender.list).anySatisfy(event ->
+                    assertThat(event.getFormattedMessage()).contains("unknown message type"));
+            verify(this.webSocket).request(1L);
+        } finally {
+            detach(appender);
+        }
+    }
+
+    @Test
+    void deliveredEewCarriesTheDecodedRawXml() throws IOException {
+        String xml = fixture("forecast_normal.xml");
+        receive(this.socket1, "raw-xml-id", java.util.Base64.getEncoder().encodeToString(gzip(xml)), "gzip");
+        assertThat(this.updates).hasSize(1);
+        assertThat(this.updates.getLast().current().getRawData()).isEqualTo(xml);
+    }
+
+    private static byte[] gzip(String text) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(out)) {
+            gz.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+        return out.toByteArray();
+    }
+
+    private static ListAppender<ILoggingEvent> rootAppender() {
+        Logger logger = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        return appender;
+    }
+
+    private static void detach(ListAppender<ILoggingEvent> appender) {
+        ((Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME)).detachAppender(appender);
+        appender.stop();
+    }
+
     @Test
     void testTelegramReleasesItsIdClaim() throws IOException {
         String xml = fixture("forecast_normal.xml");

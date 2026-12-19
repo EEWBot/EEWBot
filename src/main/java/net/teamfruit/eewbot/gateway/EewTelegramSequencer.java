@@ -21,6 +21,7 @@ import java.util.HexFormat;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Decides which EEW telegrams are accepted and in what relation to earlier ones:
@@ -77,9 +78,17 @@ final class EewTelegramSequencer {
     boolean tryClaimTelegramId(@Nullable String telegramId) {
         if (StringUtils.isBlank(telegramId))
             return true;
-        if (this.receivedTelegramIds.getIfPresent("id:" + telegramId) != null)
+        String key = "id:" + telegramId;
+        if (this.receivedTelegramIds.getIfPresent(key) != null)
             return false;
-        return this.inFlightTelegramIds.add(telegramId);
+        if (!this.inFlightTelegramIds.add(telegramId))
+            return false;
+        // Another socket may have committed and released between the check and the add.
+        if (this.receivedTelegramIds.getIfPresent(key) != null) {
+            this.inFlightTelegramIds.remove(telegramId);
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -99,7 +108,7 @@ final class EewTelegramSequencer {
      * filtered it). Numbering, delivery state and the ID are not committed if the sink throws.
      * Actual Discord/external-webhook delivery is asynchronous and outside this guarantee.
      */
-    synchronized void accept(@Nullable String telegramId, EEW eew, String xml, Consumer<DmdataEEWUpdate> sink) {
+    synchronized void accept(@Nullable String telegramId, EEW eew, Supplier<String> xml, Consumer<DmdataEEWUpdate> sink) {
         String telegramKey = telegramKey(telegramId, xml);
         // Read without rewriting duplicates, so retransmission does not renew the TTL.
         if (this.receivedTelegramIds.getIfPresent(telegramKey) != null)
@@ -143,12 +152,12 @@ final class EewTelegramSequencer {
         this.receivedTelegramIds.put(telegramKey, true);
     }
 
-    private static String telegramKey(@Nullable String id, String xml) {
+    private static String telegramKey(@Nullable String id, Supplier<String> xml) {
         if (StringUtils.isNotBlank(id))
             return "id:" + id;
         // Only missing IDs use a body hash; keep its namespace separate from DMDATA IDs.
         try {
-            return "xml:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(xml.getBytes(StandardCharsets.UTF_8)));
+            return "xml:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(xml.get().getBytes(StandardCharsets.UTF_8)));
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is unavailable", e);
         }
