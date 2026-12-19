@@ -259,7 +259,8 @@ public class DmdataWSData extends DmdataWSMessage {
                 ", format='" + this.format + '\'' +
                 ", compression='" + this.compression + '\'' +
                 ", encoding='" + this.encoding + '\'' +
-                ", body='" + this.body + '\'' +
+                // The Base64 telegram can be large; log the decoded XML explicitly when it is needed.
+                ", body=<" + (this.body != null ? this.body.length() + " chars" : "null") + ">" +
                 '}';
     }
 }

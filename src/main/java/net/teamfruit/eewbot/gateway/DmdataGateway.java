@@ -601,26 +601,33 @@ public class DmdataGateway implements Gateway<DmdataEEWUpdate> {
                 String telegramType = wsData.getHead().getType();
                 AbstractEEW eew = DmdataTelegramDecoder.parse(telegramType, body);
                 if (eew == null) {
-                    Log.logger.info("DMDATA WebSocket {}: data: {}", connectionName, wsData);
-                    if (Log.logger.isDebugEnabled())
+                    Log.logger.warn("DMDATA WebSocket {}: unknown telegram type: id={}, type={}", connectionName, wsData.getId(), telegramType);
+                    if (Log.logger.isDebugEnabled()) {
+                        Log.logger.debug("DMDATA WebSocket {}: data: {}", connectionName, wsData);
                         Log.logger.debug("DMDATA WebSocket {}: data body: {}", connectionName, new String(body, java.nio.charset.StandardCharsets.UTF_8));
-                    Log.logger.warn("DMDATA WebSocket {}: unknown telegram type: {}", connectionName, telegramType);
+                    }
                     return;
                 }
                 boolean isTest = wsData.getHead().isTest() || eew.getStatus() != JMAStatus.通常;
                 MDC.put("event.id", eew.getEventId());
                 MDC.put("event.type", "eew");
 
-                // Enqueue delivery first; the large toString() logging below stays off the critical path.
+                // Enqueue delivery first. INFO carries only identifying fields: the console appender is
+                // synchronous and still delays the next frame. Full content goes to DEBUG.
                 try {
                     if (!isTest) {
                         processEEW(wsData.getId(), eew, eew::getRawData);
                     }
                 } finally {
-                    Log.logger.info("DMDATA WebSocket {}: data: {}", connectionName, wsData);
-                    if (Log.logger.isDebugEnabled())
+                    // Head fields only: body-derived flags could throw here for unusual (e.g. test) telegrams.
+                    Log.logger.info("DMDATA WebSocket {}: {}: id={}, type={}, eventId={}, serial={}, infoType={}",
+                            connectionName, isTest ? "test EEW" : "EEW", wsData.getId(), telegramType,
+                            eew.getEventId(), eew.getSerial(), eew.getInfoType());
+                    if (Log.logger.isDebugEnabled()) {
+                        Log.logger.debug("DMDATA WebSocket {}: data: {}", connectionName, wsData);
+                        Log.logger.debug("DMDATA WebSocket {}: EEW: {}", connectionName, eew);
                         Log.logger.debug("DMDATA WebSocket {}: data body: {}", connectionName, eew.getRawData());
-                    Log.logger.info(isTest ? "DMDATA WebSocket {}: test EEW: {}" : "DMDATA WebSocket {}:  EEW: {}", connectionName, eew);
+                    }
                 }
             }
 

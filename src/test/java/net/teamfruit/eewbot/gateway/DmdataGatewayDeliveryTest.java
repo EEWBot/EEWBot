@@ -303,6 +303,26 @@ class DmdataGatewayDeliveryTest {
         assertThat(this.updates.getLast().current().getRawData()).isEqualTo(xml);
     }
 
+    @Test
+    void infoLogsCarryIdentifiersButNotTheTelegramBody() throws IOException {
+        String xml = fixture("forecast_normal.xml");
+        String base64 = java.util.Base64.getEncoder().encodeToString(gzip(xml));
+        ListAppender<ILoggingEvent> appender = rootAppender();
+        try {
+            receive(this.socket1, "log-id", base64, "gzip");
+
+            List<String> infoAndAbove = appender.list.stream()
+                    .filter(event -> event.getLevel().isGreaterOrEqual(Level.INFO))
+                    .map(ILoggingEvent::getFormattedMessage).toList();
+            assertThat(infoAndAbove).anySatisfy(message -> assertThat(message)
+                    .contains("id=log-id", "type=VXSE45", "eventId=20260511102316", "serial="));
+            assertThat(infoAndAbove).noneSatisfy(message -> assertThat(message).contains(base64));
+            assertThat(infoAndAbove).noneSatisfy(message -> assertThat(message).contains("<Report"));
+        } finally {
+            detach(appender);
+        }
+    }
+
     private static byte[] gzip(String text) throws IOException {
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
         try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(out)) {
